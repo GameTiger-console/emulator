@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: codetiger <nharishankar@gmail.com>
+Date: Tue, 29 Dec 2026 07:42:05 +0530
+Subject: [PATCH] Reset both cores of the RP2040 when it restarts, and correct
+ its interpolators, so that Doom and the PC emulator run
+
+---
+ hw/arm/rp2040.c                 | 18 +++++++++++
+ hw/misc/rp2040_sio.c            | 57 ++++++++++++++++++++-------------
+ tests/qtest/gametiger-v3-test.c | 24 ++++++++++++++
+ 3 files changed, 77 insertions(+), 22 deletions(-)
+
+diff --git a/hw/arm/rp2040.c b/hw/arm/rp2040.c
+index 3c9c129..cbf4f5c 100644
+--- a/hw/arm/rp2040.c
++++ b/hw/arm/rp2040.c
+@@ -19,6 +19,7 @@
+ #include "fpu/softfloat.h"
+ #include "qemu/datadir.h"
+ #include "qemu/log.h"
++#include "system/reset.h"
+ #include "system/address-spaces.h"
+ #include "system/runstate.h"
+ #include "target/arm/cpu.h"
+@@ -1526,6 +1527,22 @@ static void rp2040_start_core1_async_work(CPUState *cs, run_on_cpu_data data)
+     cpu_resume(cs);
+ }
+ 
++/*
++ * Loading a kernel only registers a reset for core 0. Without this one, core 1
++ * would go on with its old program after a restart by the watchdog.
++ */
++static void rp2040_reset_core1(void *opaque)
++{
++    RP2040State *s = opaque;
++    ARMCPU *cpu = s->armv7m[RP2040_PROC1].cpu;
++
++    cpu_reset(CPU(cpu));
++    cpu->power_state = PSCI_ON;
++    cpu->env.halt_reason = NOT_HALTED;
++    arm_rebuild_hflags(&cpu->env);
++    CPU(cpu)->halted = 0;
++}
++
+ static bool rp2040_core1_powered_off(RP2040State *s)
+ {
+     ARMCPU *cpu = s->armv7m[RP2040_PROC1].cpu;
+@@ -1918,6 +1935,7 @@ static void rp2040_soc_realize(DeviceState *dev, Error **errp)
+     }
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->psm), 0, RP2040_PSM_BASE);
+     rp2040_psm_set_update_callback(&s->psm, rp2040_psm_update, s);
++    qemu_register_reset(rp2040_reset_core1, s);
+ 
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->resets), errp)) {
+         return;
+diff --git a/hw/misc/rp2040_sio.c b/hw/misc/rp2040_sio.c
+index 12c9111..7e8fa9b 100644
+--- a/hw/misc/rp2040_sio.c
++++ b/hw/misc/rp2040_sio.c
+@@ -291,12 +291,24 @@ static uint32_t rp2040_sio_interp_sign_extend(uint32_t value, unsigned msb)
+     return value | (UINT32_MAX << (msb + 1));
+ }
+ 
++static uint32_t rp2040_sio_interp_input(RP2040SioState *s, unsigned core,
++                                        unsigned interp, unsigned lane)
++{
++    uint32_t ctrl = s->interp_ctrl[core]
++                                  [rp2040_sio_interp_index(interp, lane)];
++
++    return s->interp_accum[core][rp2040_sio_interp_index(
++                                 interp,
++                                 (ctrl & SIO_INTERP_CTRL_CROSS_INPUT) ?
++                                 (lane ^ 1) : lane)];
++}
++
++/* The input of a lane after its shift and mask */
+ static uint32_t rp2040_sio_interp_raw(RP2040SioState *s, unsigned core,
+                                       unsigned interp, unsigned lane)
+ {
+     uint32_t ctrl = s->interp_ctrl[core]
+                                   [rp2040_sio_interp_index(interp, lane)];
+-    uint32_t input;
+     uint32_t shifted;
+     uint32_t value;
+     unsigned shift = ctrl & SIO_INTERP_CTRL_SHIFT_MASK;
+@@ -305,15 +317,7 @@ static uint32_t rp2040_sio_interp_raw(RP2040SioState *s, unsigned core,
+     unsigned msb = (ctrl & SIO_INTERP_CTRL_MSB_MASK) >>
+                    SIO_INTERP_CTRL_MASK_MSB_SHIFT;
+ 
+-    input = s->interp_accum[core][rp2040_sio_interp_index(
+-                                  interp,
+-                                  (ctrl & SIO_INTERP_CTRL_CROSS_INPUT) ?
+-                                  (lane ^ 1) : lane)];
+-    if (ctrl & SIO_INTERP_CTRL_ADD_RAW) {
+-        return input;
+-    }
+-
+-    shifted = input >> shift;
++    shifted = rp2040_sio_interp_input(s, core, interp, lane) >> shift;
+     value = shifted & rp2040_sio_interp_mask(lsb, msb);
+     if (ctrl & SIO_INTERP_CTRL_SIGNED) {
+         value = rp2040_sio_interp_sign_extend(value, msb);
+@@ -322,6 +326,21 @@ static uint32_t rp2040_sio_interp_raw(RP2040SioState *s, unsigned core,
+     return value;
+ }
+ 
++/*
++ * What a lane adds to its base. ADD_RAW skips the shift and mask here, but has
++ * no effect on the full result.
++ */
++static uint32_t rp2040_sio_interp_addend(RP2040SioState *s, unsigned core,
++                                         unsigned interp, unsigned lane)
++{
++    uint32_t ctrl = s->interp_ctrl[core]
++                                  [rp2040_sio_interp_index(interp, lane)];
++
++    return ctrl & SIO_INTERP_CTRL_ADD_RAW ?
++           rp2040_sio_interp_input(s, core, interp, lane) :
++           rp2040_sio_interp_raw(s, core, interp, lane);
++}
++
+ static uint32_t rp2040_sio_interp_force_msb(RP2040SioState *s, unsigned core,
+                                             unsigned interp, unsigned lane,
+                                             uint32_t value)
+@@ -372,8 +391,8 @@ static void rp2040_sio_interp_compute(RP2040SioState *s, unsigned core,
+ 
+     result->raw[0] = rp2040_sio_interp_raw(s, core, interp, 0);
+     result->raw[1] = rp2040_sio_interp_raw(s, core, interp, 1);
+-    result->lane[0] = base0 + result->raw[0];
+-    result->lane[1] = base1 + result->raw[1];
++    result->lane[0] = base0 + rp2040_sio_interp_addend(s, core, interp, 0);
++    result->lane[1] = base1 + rp2040_sio_interp_addend(s, core, interp, 1);
+     result->full = base2 + result->raw[0] + result->raw[1];
+ 
+     if (blend) {
+@@ -431,18 +450,12 @@ static uint32_t rp2040_sio_interp_overf(RP2040SioState *s, unsigned core,
+     uint32_t ctrl = s->interp_ctrl[core]
+                                   [rp2040_sio_interp_index(interp, lane)];
+     unsigned shift = ctrl & SIO_INTERP_CTRL_SHIFT_MASK;
+-    unsigned lsb = (ctrl & SIO_INTERP_CTRL_LSB_MASK) >>
+-                   SIO_INTERP_CTRL_MASK_LSB_SHIFT;
+     unsigned msb = (ctrl & SIO_INTERP_CTRL_MSB_MASK) >>
+                    SIO_INTERP_CTRL_MASK_MSB_SHIFT;
+-    uint32_t input = s->interp_accum[core][rp2040_sio_interp_index(
+-                                           interp,
+-                                           (ctrl &
+-                                            SIO_INTERP_CTRL_CROSS_INPUT) ?
+-                                           (lane ^ 1) : lane)];
+-    uint32_t shifted = input >> shift;
+-
+-    return (shifted & ~rp2040_sio_interp_mask(lsb, msb)) != 0;
++    uint32_t shifted = rp2040_sio_interp_input(s, core, interp, lane) >> shift;
++
++    /* Only the bits above the mask count */
++    return (shifted & ~rp2040_sio_interp_mask(0, msb)) != 0;
+ }
+ 
+ static uint32_t rp2040_sio_interp_ctrl_read(RP2040SioState *s, unsigned core,
+diff --git a/tests/qtest/gametiger-v3-test.c b/tests/qtest/gametiger-v3-test.c
+index 319e2df..a549c24 100644
+--- a/tests/qtest/gametiger-v3-test.c
++++ b/tests/qtest/gametiger-v3-test.c
+@@ -525,6 +525,29 @@ static void test_pwm(void)
+     qtest_quit(qts);
+ }
+ 
++/* ADD_RAW skips the shift and mask for a lane, but not for the full result */
++static void test_interpolator(void)
++{
++    QTestState *qts = start();
++    const uint32_t interp = SIO + 0x80;
++
++    qtest_writel(qts, interp + 0x00, 0x12345);
++    qtest_writel(qts, interp + 0x04, 0x30);
++    qtest_writel(qts, interp + 0x08, 0x100);
++    qtest_writel(qts, interp + 0x0c, 0);
++    qtest_writel(qts, interp + 0x10, 0x20000000);
++    /* Shift by 8, and keep the bits 1 to 6 */
++    qtest_writel(qts, interp + 0x2c, 8 | 1 << 5 | 6 << 10 | 1 << 18);
++    qtest_writel(qts, interp + 0x30, 31 << 10);
++    g_assert_cmphex(qtest_readl(qts, interp + 0x20), ==, 0x12445);
++    g_assert_cmphex(qtest_readl(qts, interp + 0x28), ==, 0x20000052);
++    /* Bit 0 is below the mask, and bit 8 above it */
++    g_assert_cmphex(qtest_readl(qts, interp + 0x2c) >> 23, ==, 5);
++    qtest_writel(qts, interp + 0x00, 0x2345);
++    g_assert_cmphex(qtest_readl(qts, interp + 0x2c) >> 23, ==, 0);
++    qtest_quit(qts);
++}
++
+ static void set_machine(QTestState *qts, const char *name, const char *value)
+ {
+     qtest_qmp_assert_success(qts, "{ 'execute': 'human-monitor-command',"
+@@ -602,6 +625,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/gametiger-v3/card", test_card);
+     qtest_add_func("/gametiger-v3/picture", test_picture);
+     qtest_add_func("/gametiger-v3/pwm", test_pwm);
++    qtest_add_func("/gametiger-v3/interpolator", test_interpolator);
+     qtest_add_func("/gametiger-v3/power", test_power);
+     qtest_add_func("/gametiger-v3/buttons", test_buttons);
+     return g_test_run();

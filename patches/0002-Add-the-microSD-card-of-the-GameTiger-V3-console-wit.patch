@@ -1,0 +1,2018 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: codetiger <nharishankar@gmail.com>
+Date: Tue, 29 Dec 2026 07:12:56 +0530
+Subject: [PATCH] Add the microSD card of the GameTiger V3 console, with a
+ model of the PIO that recognizes its program
+
+---
+ hw/arm/Kconfig                  |   1 +
+ hw/arm/gametiger_v3.c           |  30 +-
+ hw/arm/rp2040.c                 |  27 +-
+ hw/dma/rp2040_dma.c             | 297 ++++++++++++-
+ hw/misc/meson.build             |   1 +
+ hw/misc/rp2040_pio.c            | 739 ++++++++++++++++++++++++++++++++
+ hw/sd/sd.c                      |   3 +-
+ hw/sd/ssi-sd.c                  |   4 +
+ hw/ssi/rp2040_xip.c             |  42 +-
+ include/hw/arm/rp2040.h         |   2 +
+ include/hw/dma/rp2040_dma.h     |  36 ++
+ include/hw/misc/rp2040_pio.h    |  78 ++++
+ include/hw/ssi/rp2040_xip.h     |   1 +
+ tests/qtest/gametiger-v3-test.c | 266 ++++++++++++
+ 14 files changed, 1493 insertions(+), 34 deletions(-)
+ create mode 100644 hw/misc/rp2040_pio.c
+ create mode 100644 include/hw/misc/rp2040_pio.h
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index d4b88e0..0d4a5d7 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -363,6 +363,7 @@ config GAMETIGER
+     default y
+     depends on TCG && ARM
+     select RP2040
++    select SSI_SD
+     select ST7789
+ 
+ config RP2040
+diff --git a/hw/arm/gametiger_v3.c b/hw/arm/gametiger_v3.c
+index 9b3be39..e895977 100644
+--- a/hw/arm/gametiger_v3.c
++++ b/hw/arm/gametiger_v3.c
+@@ -5,8 +5,10 @@
+  * buttons, a speaker, a microSD slot and a battery.
+  * See https://github.com/codetiger/GameTiger
+  *
+- * Not implemented yet: the microSD card, which is connected to PIO0, the
+- * stretched picture of Game Boy games through PIO1, and sound.
++ * An image of a microSD card is a drive: -drive if=sd,format=raw,file=card.img
++ *
++ * Not implemented yet: the stretched picture of Game Boy games, which goes to
++ * the display through PIO1, and sound.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -20,9 +22,13 @@
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/sd/sd.h"
+ #include "hw/ssi/ssi.h"
+ #include "qom/object.h"
+ #include "system/address-spaces.h"
++#include "system/block-backend.h"
++#include "system/blockdev.h"
+ #include "system/system.h"
+ #include "ui/input.h"
+ 
+@@ -32,6 +38,7 @@
+ #define PIN_LCD_CS            1
+ #define PIN_LCD_RESET         4
+ #define PIN_USB_POWER         16
++#define PIN_CARD_CS           25
+ #define ADC_INPUT_BATTERY     0
+ 
+ /* Two equal resistors halve the voltage for the ADC, which measures 3.3 V */
+@@ -126,6 +133,24 @@ static void gametiger_v3_update_power(GameTigerV3MachineState *s)
+                          s->battery_mv * 4096 / 2 / 3300);
+ }
+ 
++static void gametiger_v3_add_card(GameTigerV3MachineState *s)
++{
++    DeviceState *slot = ssi_create_peripheral(s->soc.pio[0].ssi, "ssi-sd");
++    DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
++    DeviceState *card;
++
++    qdev_connect_gpio_out_named(DEVICE(&s->soc.sio), "gpio-out", PIN_CARD_CS,
++                                qdev_get_gpio_in_named(slot, SSI_GPIO_CS, 0));
++    if (!dinfo) {
++        return;
++    }
++    card = qdev_new(TYPE_SD_CARD_SPI);
++    qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
++                            &error_fatal);
++    qdev_realize_and_unref(card, qdev_get_child_bus(slot, "sd-bus"),
++                           &error_fatal);
++}
++
+ static void gametiger_v3_init(MachineState *machine)
+ {
+     GameTigerV3MachineState *s = GAMETIGER_V3_MACHINE(machine);
+@@ -159,6 +184,7 @@ static void gametiger_v3_init(MachineState *machine)
+                                                        SSI_GPIO_CS, 0));
+     qdev_connect_gpio_out_named(sio, "gpio-out", PIN_LCD_RESET,
+                                 qdev_get_gpio_in_named(display, "reset", 0));
++    gametiger_v3_add_card(s);
+ 
+     object_initialize_child(OBJECT(machine), "keys", &s->keys,
+                             TYPE_GAMETIGER_KEYS);
+diff --git a/hw/arm/rp2040.c b/hw/arm/rp2040.c
+index 292bff0..ecb8bd1 100644
+--- a/hw/arm/rp2040.c
++++ b/hw/arm/rp2040.c
+@@ -28,6 +28,8 @@
+ #include <math.h>
+ 
+ #define RP2040_UART0_BASE 0x40034000
++#define RP2040_PIO0_IRQ_0 7
++#define RP2040_PIO1_IRQ_0 9
+ #define RP2040_SPI0_IRQ   18
+ #define RP2040_SPI1_IRQ   19
+ #define RP2040_UART0_IRQ  20
+@@ -252,8 +254,6 @@ static const struct {
+     { "rp2040.i2c1",     0x40048000, 0x4000 },
+     { "rp2040.pwm",      0x40050000, 0x4000 },
+     { "rp2040.rtc",      0x4005c000, 0x4000 },
+-    { "rp2040.pio0",     0x50200000, 0x10000 },
+-    { "rp2040.pio1",     0x50300000, 0x10000 },
+ };
+ 
+ typedef struct RP2040BootromFunction {
+@@ -1665,6 +1665,11 @@ static void rp2040_soc_init(Object *obj)
+         object_initialize_child(obj, name, &s->spi[i], TYPE_RP2040_SPI);
+     }
+     object_initialize_child(obj, "adc", &s->adc, TYPE_RP2040_ADC);
++    for (i = 0; i < ARRAY_SIZE(s->pio); i++) {
++        g_autofree char *name = g_strdup_printf("pio%d", i);
++
++        object_initialize_child(obj, name, &s->pio[i], TYPE_RP2040_PIO);
++    }
+ 
+     object_initialize_child(obj, "xip", &s->xip, TYPE_RP2040_XIP);
+     object_initialize_child(obj, "busctrl", &s->busctrl,
+@@ -2102,6 +2107,24 @@ static void rp2040_soc_realize(DeviceState *dev, Error **errp)
+     }
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, RP2040_ADC_BASE);
+ 
++    for (i = 0; i < ARRAY_SIZE(s->pio); i++) {
++        SysBusDevice *sbd = SYS_BUS_DEVICE(&s->pio[i]);
++        int irq = i ? RP2040_PIO1_IRQ_0 : RP2040_PIO0_IRQ_0;
++
++        qdev_connect_clock_in(DEVICE(sbd), "clk",
++                              qdev_get_clock_out(DEVICE(&s->clocks),
++                                                 "clk-sys"));
++        if (!sysbus_realize(sbd, errp)) {
++            return;
++        }
++        sysbus_mmio_map(sbd, 0, i ? RP2040_PIO1_BASE : RP2040_PIO0_BASE);
++        sysbus_connect_irq(sbd, 0, s->irq[irq]);
++        sysbus_connect_irq(sbd, 1, s->irq[irq + 1]);
++        rp2040_pio_connect_dma(&s->pio[i], &s->dma,
++                               i ? RP2040_DREQ_PIO1_TX0 :
++                                   RP2040_DREQ_PIO0_TX0);
++    }
++
+     rp2040_update_nmi(s);
+     rp2040_update_uart_pins(s);
+ }
+diff --git a/hw/dma/rp2040_dma.c b/hw/dma/rp2040_dma.c
+index 76f646d..9a44556 100644
+--- a/hw/dma/rp2040_dma.c
++++ b/hw/dma/rp2040_dma.c
+@@ -110,6 +110,8 @@
+ #define DMA_XIP_CTRL_START       0x14000000u
+ #define DMA_SRAM_START           0x20000000u
+ #define DMA_CHUNK_SIZE           4096u
++/* How late the host may let software start the next block of a stream */
++#define DMA_HOST_DELAY_NS        (30 * SCALE_MS)
+ 
+ static uint32_t rp2040_dma_ints(RP2040DmaState *s, unsigned irq)
+ {
+@@ -283,19 +285,23 @@ static void rp2040_dma_sniff_bswap(uint8_t *buf, unsigned width)
+ }
+ 
+ static uint32_t rp2040_dma_crc32_table[256];
++static uint16_t rp2040_dma_crc16_table[256];
+ 
+-static void rp2040_dma_init_crc32_table(void)
++static void rp2040_dma_init_crc_tables(void)
+ {
+     uint32_t i;
+     int bit;
+ 
+     for (i = 0; i < ARRAY_SIZE(rp2040_dma_crc32_table); i++) {
+         uint32_t crc = i << 24;
++        uint16_t crc16 = i << 8;
+ 
+         for (bit = 0; bit < 8; bit++) {
+             crc = (crc & BIT(31)) ? (crc << 1) ^ 0x04c11db7 : crc << 1;
++            crc16 = (crc16 & BIT(15)) ? (crc16 << 1) ^ 0x1021 : crc16 << 1;
+         }
+         rp2040_dma_crc32_table[i] = crc;
++        rp2040_dma_crc16_table[i] = crc16;
+     }
+ }
+ 
+@@ -317,15 +323,11 @@ static uint32_t rp2040_dma_sniff_crc16(uint32_t crc, const uint8_t *buf,
+ {
+     uint16_t crc16 = crc;
+     int i;
+-    int bit;
+ 
+     for (i = 0; i < width; i++) {
+         uint8_t byte = reverse ? revbit8(buf[i]) : buf[i];
+ 
+-        crc16 ^= (uint16_t)byte << 8;
+-        for (bit = 0; bit < 8; bit++) {
+-            crc16 = (crc16 & BIT(15)) ? (crc16 << 1) ^ 0x1021 : crc16 << 1;
+-        }
++        crc16 = (crc16 << 8) ^ rp2040_dma_crc16_table[(crc16 >> 8) ^ byte];
+     }
+     return (crc & 0xffff0000) | crc16;
+ }
+@@ -427,31 +429,107 @@ static bool rp2040_dma_is_memory(uint32_t addr, uint32_t size)
+            addr < end && size <= end - addr;
+ }
+ 
++static bool rp2040_dma_has_ring(RP2040DmaChannel *ch, bool write)
++{
++    return (ch->ctrl & DMA_CTRL_RING_SIZE_MASK) &&
++           !!(ch->ctrl & DMA_CTRL_RING_SEL) == write;
++}
++
++static uint32_t rp2040_dma_ring_size(RP2040DmaChannel *ch)
++{
++    return 1u << ((ch->ctrl & DMA_CTRL_RING_SIZE_MASK) >>
++                  DMA_CTRL_RING_SIZE_SHIFT);
++}
++
++/* A ring that is smaller than one transfer is not worth a fast path */
++static bool rp2040_dma_ring_fits(RP2040DmaChannel *ch, unsigned width)
++{
++    return !(ch->ctrl & DMA_CTRL_RING_SIZE_MASK) ||
++           rp2040_dma_ring_size(ch) >= width;
++}
++
++/* The bytes from an address on until a ring starts again */
++static uint32_t rp2040_dma_span(RP2040DmaChannel *ch, uint32_t addr,
++                                bool write)
++{
++    uint32_t ring = rp2040_dma_ring_size(ch);
++
++    return rp2040_dma_has_ring(ch, write) ? ring - (addr & (ring - 1)) :
++                                            UINT32_MAX;
++}
++
++/* Goes on by a size that is at most the span */
++static uint32_t rp2040_dma_advance(RP2040DmaChannel *ch, uint32_t addr,
++                                   uint32_t size, bool write)
++{
++    if (rp2040_dma_span(ch, addr, write) == size) {
++        return addr + size - rp2040_dma_ring_size(ch);
++    }
++    return addr + size;
++}
++
++/* The area that a channel uses for a side that counts up */
++static void rp2040_dma_area(RP2040DmaChannel *ch, bool write, uint32_t *addr,
++                            uint32_t *size)
++{
++    if (rp2040_dma_has_ring(ch, write)) {
++        *size = rp2040_dma_ring_size(ch);
++        *addr &= ~(*size - 1);
++    }
++}
++
++static bool rp2040_dma_sniffs(RP2040DmaState *s, unsigned index)
++{
++    return (s->sniff_ctrl & DMA_SNIFF_CTRL_EN) &&
++           (s->chan[index].ctrl & DMA_CTRL_SNIFF_EN) &&
++           (s->sniff_ctrl & DMA_SNIFF_CTRL_DMACH_MASK) >>
++           DMA_SNIFF_CTRL_DMACH_SHIFT == index;
++}
++
++static void rp2040_dma_sniff_buffer(RP2040DmaState *s, unsigned index,
++                                    const uint8_t *buf, uint32_t size,
++                                    unsigned width)
++{
++    uint32_t i;
++
++    if (rp2040_dma_sniffs(s, index)) {
++        for (i = 0; i < size; i += width) {
++            rp2040_dma_sniff_update(s, index, &buf[i], width);
++        }
++    }
++}
++
+ /*
+  * Copies or fills memory in large pieces, with the same result as single
+  * transfers. Returns false if the channel needs those.
+  */
+-static bool rp2040_dma_run_memory(RP2040DmaState *s, RP2040DmaChannel *ch,
++static bool rp2040_dma_run_memory(RP2040DmaState *s, unsigned index,
+                                   uint32_t count, unsigned width)
+ {
++    RP2040DmaChannel *ch = &s->chan[index];
+     QEMU_UNINITIALIZED uint8_t buf[DMA_CHUNK_SIZE];
+     bool fill = !(ch->ctrl & DMA_CTRL_INCR_READ);
+     uint32_t size = count * width;
++    uint32_t from = ch->read_addr, from_size = fill ? width : size;
++    uint32_t to = ch->write_addr, to_size = size;
+     uint32_t i;
+ 
+     if (count < 16 || size / width != count ||
+-        !(ch->ctrl & DMA_CTRL_INCR_WRITE) ||
+-        (ch->ctrl & (DMA_CTRL_RING_SIZE_MASK | DMA_CTRL_BSWAP |
+-                     DMA_CTRL_SNIFF_EN)) ||
++        !(ch->ctrl & DMA_CTRL_INCR_WRITE) || (ch->ctrl & DMA_CTRL_BSWAP) ||
+         ((ch->read_addr | ch->write_addr) & (width - 1)) ||
+-        ch->write_addr < DMA_SRAM_START ||
+-        !rp2040_dma_is_memory(ch->write_addr, size) ||
+-        !rp2040_dma_is_memory(ch->read_addr, fill ? width : size)) {
++        !rp2040_dma_ring_fits(ch, width)) {
++        return false;
++    }
++    if (!fill) {
++        rp2040_dma_area(ch, false, &from, &from_size);
++    }
++    rp2040_dma_area(ch, true, &to, &to_size);
++    if (to < DMA_SRAM_START || !rp2040_dma_is_memory(to, to_size) ||
++        !rp2040_dma_is_memory(from, from_size)) {
+         return false;
+     }
+     /* Overlapping areas would repeat data that was just written */
+-    if (ch->read_addr < ch->write_addr + size &&
+-        ch->write_addr < ch->read_addr + (fill ? width : size)) {
++    if (from < to + to_size && to < from + from_size) {
+         return false;
+     }
+ 
+@@ -465,20 +543,86 @@ static bool rp2040_dma_run_memory(RP2040DmaState *s, RP2040DmaChannel *ch,
+     while (size > 0) {
+         uint32_t part = MIN(size, sizeof(buf));
+ 
++        part = MIN(part, rp2040_dma_span(ch, ch->write_addr, true));
+         if (!fill) {
++            part = MIN(part, rp2040_dma_span(ch, ch->read_addr, false));
+             address_space_read(&s->dma_as, ch->read_addr,
+                                MEMTXATTRS_UNSPECIFIED, buf, part);
+-            ch->read_addr += part;
++            ch->read_addr = rp2040_dma_advance(ch, ch->read_addr, part, false);
+         }
++        rp2040_dma_sniff_buffer(s, index, buf, part, width);
+         address_space_write(&s->dma_as, ch->write_addr,
+                             MEMTXATTRS_UNSPECIFIED, buf, part);
+-        ch->write_addr += part;
++        ch->write_addr = rp2040_dma_advance(ch, ch->write_addr, part, true);
+         ch->trans_count -= part / width;
+         size -= part;
+     }
+     return true;
+ }
+ 
++/*
++ * Moves memory to the FIFO of a peripheral, until all is done or the FIFO stays
++ * full. Returns false if the channel needs single transfers.
++ */
++static bool rp2040_dma_run_fifo_write(RP2040DmaState *s, unsigned index,
++                                      uint32_t count, unsigned width)
++{
++    RP2040DmaChannel *ch = &s->chan[index];
++    RP2040DmaFifo *fifo = &s->fifo[rp2040_dma_treq(ch)];
++    QEMU_UNINITIALIZED uint8_t buf[DMA_CHUNK_SIZE];
++    QEMU_UNINITIALIZED uint32_t data[DMA_CHUNK_SIZE / 4];
++    bool same = !(ch->ctrl & DMA_CTRL_INCR_READ);
++    uint32_t size = count * width;
++    uint32_t from = ch->read_addr, from_size = same ? width : size;
++
++    if (!fifo->write || ch->write_addr != fifo->addr ||
++        size / width != count ||
++        (ch->ctrl & (DMA_CTRL_INCR_WRITE | DMA_CTRL_BSWAP)) ||
++        (ch->read_addr & (width - 1)) || !rp2040_dma_ring_fits(ch, width)) {
++        return false;
++    }
++    if (!same) {
++        rp2040_dma_area(ch, false, &from, &from_size);
++    }
++    if (!rp2040_dma_is_memory(from, from_size)) {
++        return false;
++    }
++
++    while (count > 0) {
++        uint32_t part = MIN(count, ARRAY_SIZE(data));
++        uint32_t i, done;
++
++        if (!same) {
++            part = MIN(part, rp2040_dma_span(ch, ch->read_addr, false) /
++                             width);
++        }
++        address_space_read(&s->dma_as, ch->read_addr, MEMTXATTRS_UNSPECIFIED,
++                           buf, same ? width : part * width);
++        for (i = 0; i < part; i++) {
++            const uint8_t *value = same ? buf : &buf[i * width];
++
++            data[i] = width == 1 ? value[0] * 0x01010101u :
++                      width == 2 ? lduw_le_p(value) * 0x00010001u :
++                                   ldl_le_p(value);
++        }
++        done = fifo->write(fifo->opaque, data, part);
++        for (i = 0; rp2040_dma_sniffs(s, index) && i < done; i++) {
++            rp2040_dma_sniff_update(s, index, same ? buf : &buf[i * width],
++                                    width);
++        }
++        ch->trans_count -= done;
++        count -= done;
++        if (!same) {
++            ch->read_addr = rp2040_dma_advance(ch, ch->read_addr, done * width,
++                                               false);
++        }
++        if (done < part) {
++            break;
++        }
++    }
++    return true;
++}
++
+ /*
+  * Moves memory to a single address, such as a transmitter or a variable that
+  * only the checksum unit makes useful, and reads it in large pieces. Returns
+@@ -543,7 +687,8 @@ static void rp2040_dma_run_beats(RP2040DmaState *s, unsigned index,
+ 
+     width = rp2040_dma_transfer_size(ch);
+     count = MIN(ch->trans_count, beats);
+-    if (rp2040_dma_run_memory(s, ch, count, width) ||
++    if (rp2040_dma_run_fifo_write(s, index, count, width) ||
++        rp2040_dma_run_memory(s, index, count, width) ||
+         rp2040_dma_run_stream(s, index, count, width)) {
+         count = 0;
+     }
+@@ -612,6 +757,19 @@ void rp2040_dma_set_dreq_period(RP2040DmaState *s, unsigned dreq,
+     s->dreq_period_ps[dreq] = period_ps;
+ }
+ 
++void rp2040_dma_set_fifo(RP2040DmaState *s, unsigned dreq, hwaddr addr,
++                         RP2040DmaFifoWrite write, RP2040DmaFifoRead read,
++                         void *opaque)
++{
++    g_assert(dreq < RP2040_DMA_NUM_DREQS);
++    s->fifo[dreq] = (RP2040DmaFifo) {
++        .addr = addr,
++        .write = write,
++        .read = read,
++        .opaque = opaque,
++    };
++}
++
+ /* Returns 0 if a DREQ is not suitable for whole blocks */
+ static uint64_t rp2040_dma_block_period_ps(RP2040DmaState *s, uint32_t treq)
+ {
+@@ -661,6 +819,7 @@ static void rp2040_dma_service_blocks(RP2040DmaState *s)
+             break;
+         }
+         s->chan[next].block_active = false;
++        s->chan[next].block_ended = true;
+         s->block_now_ns = s->chan[next].block_end_ns;
+         rp2040_dma_finish_channel(s, next);
+     }
+@@ -684,15 +843,111 @@ static void rp2040_dma_start_block(RP2040DmaState *s, unsigned index,
+     int64_t start = s->block_servicing ? s->block_now_ns :
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+ 
++    /*
++     * Software that plays sound starts each block in the interrupt of the one
++     * before. That takes microseconds on the chip, but can take 20 ms on a busy
++     * host, which would slow down the sound. The timers of the DMA do not stop
++     * between blocks, so go on where the last one ended.
++     */
++    if (rp2040_dma_treq_is_timer(rp2040_dma_treq(ch)) && ch->block_ended &&
++        start - ch->block_end_ns < DMA_HOST_DELAY_NS) {
++        start = ch->block_end_ns;
++    }
++    ch->block_ended = false;
++
+     ch->block_end_ns = start +
+                        MAX(muldiv64(ch->trans_count, period_ps, 1000), 1);
++    s->block_moving = true;
++    s->block_moving_end_ns = ch->block_end_ns;
+     rp2040_dma_run_beats(s, index, UINT32_MAX, false);
++    s->block_moving = false;
++    if (ch->trans_count != 0 && !(ch->ctrl & DMA_CTRL_ERROR_MASK)) {
++        /* The FIFO is full, and tells when it has space again */
++        return;
++    }
+     ch->block_active = true;
+     if (!s->block_servicing) {
+         timer_mod_anticipate(s->block_timer, ch->block_end_ns);
+     }
+ }
+ 
++/* Moves what a FIFO holds to where the channel writes it */
++static void rp2040_dma_run_fifo_read(RP2040DmaState *s, unsigned index)
++{
++    RP2040DmaChannel *ch = &s->chan[index];
++    RP2040DmaFifo *fifo = &s->fifo[rp2040_dma_treq(ch)];
++    unsigned width = rp2040_dma_transfer_size(ch);
++    uint32_t data[8];
++    uint8_t buf[sizeof(data)];
++    uint32_t count, i;
++
++    while (ch->trans_count != 0 &&
++           (count = fifo->read(fifo->opaque, data,
++                               MIN(ch->trans_count, ARRAY_SIZE(data)))) != 0) {
++        for (i = 0; i < count; i++) {
++            uint32_t value = data[i];
++
++            if (ch->ctrl & DMA_CTRL_BSWAP) {
++                value = width == 4 ? bswap32(value) :
++                        width == 2 ? bswap16(value) : value;
++            }
++            stn_le_p(&buf[i * width], width, value);
++        }
++        rp2040_dma_sniff_buffer(s, index, buf, count * width, width);
++        ch->trans_count -= count;
++        for (i = 0; i < count * width;) {
++            uint32_t part = width;
++
++            if (ch->ctrl & DMA_CTRL_INCR_WRITE) {
++                part = MIN(count * width - i,
++                           MAX(rp2040_dma_span(ch, ch->write_addr, true),
++                               width));
++            }
++            if (address_space_write(&s->dma_as, ch->write_addr,
++                                    MEMTXATTRS_UNSPECIFIED, &buf[i],
++                                    part) != MEMTX_OK) {
++                ch->ctrl |= DMA_CTRL_WRITE_ERROR | DMA_CTRL_AHB_ERROR;
++                rp2040_dma_finish_channel(s, index);
++                return;
++            }
++            if (ch->ctrl & DMA_CTRL_INCR_WRITE) {
++                ch->write_addr = rp2040_dma_advance(ch, ch->write_addr, part,
++                                                    true);
++            }
++            i += part;
++        }
++    }
++
++    if (ch->trans_count == 0) {
++        if (s->block_moving) {
++            /* The last value only arrives when the block has been sent */
++            ch->block_end_ns = s->block_moving_end_ns;
++            ch->block_active = true;
++        } else {
++            rp2040_dma_finish_channel(s, index);
++        }
++    }
++}
++
++void rp2040_dma_fifo_ready(RP2040DmaState *s, unsigned dreq)
++{
++    int i;
++
++    for (i = 0; i < RP2040_DMA_NUM_CHANNELS; i++) {
++        RP2040DmaChannel *ch = &s->chan[i];
++
++        if (!(ch->ctrl & DMA_CTRL_BUSY) || ch->block_active ||
++            ch->trans_count == 0 || rp2040_dma_treq(ch) != dreq) {
++            continue;
++        }
++        if (s->fifo[dreq].read) {
++            rp2040_dma_run_fifo_read(s, i);
++        } else if (!s->block_moving && s->dreq_period_ps[dreq] != 0) {
++            rp2040_dma_start_block(s, i, s->dreq_period_ps[dreq]);
++        }
++    }
++}
++
+ static void rp2040_dma_start_channel(RP2040DmaState *s, unsigned index)
+ {
+     RP2040DmaChannel *ch = &s->chan[index];
+@@ -725,6 +980,8 @@ static void rp2040_dma_start_channel(RP2040DmaState *s, unsigned index)
+         rp2040_dma_run_beats(s, index, UINT32_MAX, true);
+     } else if ((period_ps = rp2040_dma_block_period_ps(s, treq)) != 0) {
+         rp2040_dma_start_block(s, index, period_ps);
++    } else if (s->fifo[treq].read) {
++        rp2040_dma_run_fifo_read(s, index);
+     } else if ((rp2040_dma_treq_is_connected_level(treq) ||
+                 treq == RP2040_DREQ_XIP_SSIRX) && s->dreq_level[treq]) {
+         rp2040_dma_dreq_pulse(s, treq);
+@@ -856,6 +1113,7 @@ static void rp2040_dma_abort_channel(RP2040DmaState *s, unsigned index)
+     ch->ctrl &= ~DMA_CTRL_BUSY;
+     ch->trans_count = 0;
+     ch->block_active = false;
++    ch->block_ended = false;
+     if (treq < RP2040_DMA_NUM_DREQS &&
+         !rp2040_dma_dreq_has_busy_channel(s, treq, index)) {
+         s->pending_dreq[treq] = 0;
+@@ -1159,6 +1417,7 @@ static void rp2040_dma_reset(DeviceState *dev)
+         s->chan[i].ctrl = i << DMA_CTRL_CHAIN_TO_SHIFT;
+         s->chan[i].paced_nyi_logged = false;
+         s->chan[i].block_active = false;
++        s->chan[i].block_ended = false;
+     }
+     timer_del(s->block_timer);
+     s->intr = 0;
+@@ -1197,7 +1456,7 @@ static void rp2040_dma_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(obj), rp2040_dma_dreq, "dreq",
+                             RP2040_DMA_NUM_DREQS);
+     s->clk_sys = qdev_init_clock_in(DEVICE(obj), "clk-sys", NULL, NULL, 0);
+-    rp2040_dma_init_crc32_table();
++    rp2040_dma_init_crc_tables();
+     s->block_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rp2040_dma_block_cb, s);
+     for (i = 0; i < RP2040_DMA_NUM_TIMERS; i++) {
+         s->pacing_timer[i].dma = s;
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 09a242f..6b35d8f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -103,6 +103,7 @@ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_clocks.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_iobank0.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_ioqspi.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_pads.c'))
++system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_pio.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_pll.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_psm.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_resets.c'))
+diff --git a/hw/misc/rp2040_pio.c b/hw/misc/rp2040_pio.c
+new file mode 100644
+index 0000000..833b3f3
+--- /dev/null
++++ b/hw/misc/rp2040_pio.c
+@@ -0,0 +1,739 @@
++/*
++ * RP2040 programmable I/O block
++ *
++ * This does not run instructions one by one. It has the registers and FIFOs of
++ * the state machines, and recognizes programs by their instructions. A known
++ * program moves whole bytes at the moment they are written, and the DMA is told
++ * how long that takes on the wire. Programs that it does not know are logged as
++ * unimplemented, and never take data from their FIFO.
++ *
++ * Known programs:
++ *  - SPI controller in mode 0 with 8 bits, highest bit first, in a loop of
++ *    "out pins, 1 side 0" and "in pins, 1 side 1" with any delays. It is
++ *    connected to the SSI bus of the block, whatever pins it selects.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
++#include "hw/misc/rp2040.h"
++#include "hw/misc/rp2040_pio.h"
++#include "migration/vmstate.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define PIO_CTRL              0x000
++#define PIO_FSTAT             0x004
++#define PIO_FDEBUG            0x008
++#define PIO_FLEVEL            0x00c
++#define PIO_TXF0              0x010
++#define PIO_TXF3              0x01c
++#define PIO_RXF0              0x020
++#define PIO_RXF3              0x02c
++#define PIO_IRQ               0x030
++#define PIO_IRQ_FORCE         0x034
++#define PIO_INPUT_SYNC_BYPASS 0x038
++#define PIO_DBG_PADOUT        0x03c
++#define PIO_DBG_PADOE         0x040
++#define PIO_DBG_CFGINFO       0x044
++#define PIO_INSTR_MEM0        0x048
++#define PIO_INSTR_MEM31       0x0c4
++#define PIO_SM0               0x0c8
++#define PIO_SM_END            0x128
++#define PIO_INTR              0x128
++#define PIO_INTE0             0x12c
++#define PIO_INTF0             0x130
++#define PIO_INTS0             0x134
++#define PIO_INTE1             0x138
++#define PIO_INTF1             0x13c
++#define PIO_INTS1             0x140
++
++#define SM_SIZE               0x18
++#define SM_CLKDIV             0x00
++#define SM_EXECCTRL           0x04
++#define SM_SHIFTCTRL          0x08
++#define SM_ADDR               0x0c
++#define SM_INSTR              0x10
++#define SM_PINCTRL            0x14
++
++#define FDEBUG_RXUNDER_SHIFT  8
++#define FDEBUG_TXOVER_SHIFT   16
++#define FDEBUG_TXSTALL_SHIFT  24
++#define FDEBUG_MASK           0x0f0f0f0f
++
++#define EXECCTRL_SIDE_EN      BIT(30)
++#define EXECCTRL_WRITABLE     0x7fffff9f
++#define SHIFTCTRL_AUTOPUSH    BIT(16)
++#define SHIFTCTRL_AUTOPULL    BIT(17)
++#define SHIFTCTRL_IN_RIGHT    BIT(18)
++#define SHIFTCTRL_OUT_RIGHT   BIT(19)
++#define SHIFTCTRL_JOIN_TX     BIT(30)
++#define SHIFTCTRL_JOIN_RX     BIT(31)
++#define SHIFTCTRL_JOIN_MASK   (SHIFTCTRL_JOIN_TX | SHIFTCTRL_JOIN_RX)
++#define SHIFTCTRL_WRITABLE    0xffff0000
++
++#define INSTR_OPCODE(i)       ((i) >> 13)
++#define OPCODE_JMP            0
++#define OPCODE_SET            7
++/* With one side-set bit, the other four of the field are the delay */
++#define INSTR_DELAY_MASK      0x0f00
++#define INSTR_DELAY(i)        extract32(i, 8, 4)
++#define INSTR_OUT_PIN_SIDE_0  0x6001
++#define INSTR_IN_PIN_SIDE_1   0x5001
++
++#define NUM_MACHINES          RP2040_PIO_NUM_MACHINES
++#define INTR_MASK             0xfff
++/* 32 instructions, 4 state machines and 4 words in a FIFO */
++#define CFGINFO_VALUE         0x00200404
++
++static unsigned rp2040_pio_tx_depth(RP2040PioMachine *sm)
++{
++    if (sm->shiftctrl & SHIFTCTRL_JOIN_RX) {
++        return 0;
++    }
++    return RP2040_PIO_FIFO_DEPTH << !!(sm->shiftctrl & SHIFTCTRL_JOIN_TX);
++}
++
++static unsigned rp2040_pio_rx_depth(RP2040PioMachine *sm)
++{
++    if (sm->shiftctrl & SHIFTCTRL_JOIN_TX) {
++        return 0;
++    }
++    return RP2040_PIO_FIFO_DEPTH << !!(sm->shiftctrl & SHIFTCTRL_JOIN_RX);
++}
++
++static void rp2040_pio_push(RP2040PioFifo *fifo, uint32_t value)
++{
++    fifo->data[(fifo->head + fifo->len) % ARRAY_SIZE(fifo->data)] = value;
++    fifo->len++;
++}
++
++static uint32_t rp2040_pio_pop(RP2040PioFifo *fifo)
++{
++    uint32_t value = fifo->data[fifo->head];
++
++    fifo->head = (fifo->head + 1) % ARRAY_SIZE(fifo->data);
++    fifo->len--;
++    return value;
++}
++
++static bool rp2040_pio_enabled(RP2040PioMachine *sm)
++{
++    return sm->pio->ctrl & BIT(sm->index);
++}
++
++static uint32_t rp2040_pio_intr(RP2040PioState *s)
++{
++    uint32_t value = (s->irq_flags & 0xf) << 8;
++    int i;
++
++    for (i = 0; i < NUM_MACHINES; i++) {
++        value |= (s->sm[i].rx.len != 0) << i;
++        value |= (s->sm[i].tx.len < rp2040_pio_tx_depth(&s->sm[i])) << (i + 4);
++    }
++    return value;
++}
++
++static uint32_t rp2040_pio_ints(RP2040PioState *s, unsigned irq)
++{
++    return (rp2040_pio_intr(s) & s->inte[irq]) | s->intf[irq];
++}
++
++static void rp2040_pio_update_irq(RP2040PioState *s)
++{
++    int i;
++
++    for (i = 0; i < RP2040_PIO_NUM_IRQS; i++) {
++        if (s->inte[i] || s->intf[i]) {
++            qemu_set_irq(s->irq[i], rp2040_pio_ints(s, i) != 0);
++        } else {
++            qemu_set_irq(s->irq[i], 0);
++        }
++    }
++}
++
++static uint32_t rp2040_pio_spi_cycles(RP2040PioMachine *sm)
++{
++    const uint32_t shift = SHIFTCTRL_AUTOPUSH | SHIFTCTRL_AUTOPULL;
++    unsigned bottom = extract32(sm->execctrl, 7, 5);
++    unsigned top = extract32(sm->execctrl, 12, 5);
++    uint16_t out = sm->pio->program[bottom];
++    uint16_t in = sm->pio->program[top];
++
++    if (top != bottom + 1 || (sm->execctrl & EXECCTRL_SIDE_EN) ||
++        extract32(sm->pinctrl, 29, 3) != 1 ||
++        (sm->shiftctrl & (shift | SHIFTCTRL_IN_RIGHT |
++                          SHIFTCTRL_OUT_RIGHT)) != shift ||
++        extract32(sm->shiftctrl, 20, 5) != 8 ||
++        extract32(sm->shiftctrl, 25, 5) != 8 ||
++        (out & ~INSTR_DELAY_MASK) != INSTR_OUT_PIN_SIDE_0 ||
++        (in & ~INSTR_DELAY_MASK) != INSTR_IN_PIN_SIDE_1) {
++        return 0;
++    }
++    return 8 * (INSTR_DELAY(out) + INSTR_DELAY(in) + 2);
++}
++
++/* To call after a change of the program, the settings or the clock */
++static void rp2040_pio_update_program(RP2040PioMachine *sm)
++{
++    RP2040PioState *s = sm->pio;
++    uint64_t hz = clock_get_hz(s->clk);
++    uint64_t divider = sm->clkdiv >> 8; /* In 1/256 */
++    uint64_t period = 0;
++
++    if (divider < 0x100) {
++        divider += 0x1000000;
++    }
++    sm->cycles_per_byte = rp2040_pio_spi_cycles(sm);
++    if (hz != 0 && sm->cycles_per_byte != 0) {
++        period = muldiv64(sm->cycles_per_byte * divider,
++                          UINT64_C(1000000000000) / 256, hz);
++    }
++    if (s->dma) {
++        rp2040_dma_set_dreq_period(s->dma, s->first_dreq + sm->index, period);
++    }
++}
++
++static void rp2040_pio_update_programs(RP2040PioState *s)
++{
++    int i;
++
++    for (i = 0; i < NUM_MACHINES; i++) {
++        rp2040_pio_update_program(&s->sm[i]);
++    }
++}
++
++static void rp2040_pio_clock_update(void *opaque, ClockEvent event)
++{
++    rp2040_pio_update_programs(opaque);
++}
++
++static void rp2040_pio_rx_ready(RP2040PioMachine *sm)
++{
++    if (sm->rx.len != 0 && sm->pio->dma) {
++        rp2040_dma_fifo_ready(sm->pio->dma, sm->pio->first_dreq +
++                              NUM_MACHINES + sm->index);
++    }
++}
++
++/* Runs until there is nothing to send, or no space for what it receives */
++static void rp2040_pio_run(RP2040PioMachine *sm)
++{
++    if (sm->running || !rp2040_pio_enabled(sm) || sm->tx.len == 0) {
++        return;
++    }
++    if (sm->cycles_per_byte == 0) {
++        if (!sm->unknown_logged) {
++            qemu_log_mask(LOG_UNIMP, "rp2040.pio: unknown program of state "
++                          "machine %u\n", sm->index);
++            sm->unknown_logged = true;
++        }
++        return;
++    }
++
++    sm->running = true;
++    while (sm->tx.len != 0 && !sm->isr_full) {
++        uint32_t value = rp2040_pio_pop(&sm->tx) >> 24;
++
++        value = ssi_transfer(sm->pio->ssi, value) & 0xff;
++        if (sm->rx.len == rp2040_pio_rx_depth(sm)) {
++            sm->isr = value;
++            sm->isr_full = true;
++        } else {
++            rp2040_pio_push(&sm->rx, value);
++        }
++        if (sm->rx.len == rp2040_pio_rx_depth(sm)) {
++            rp2040_pio_rx_ready(sm);
++        }
++    }
++    sm->running = false;
++    rp2040_pio_rx_ready(sm);
++}
++
++static bool rp2040_pio_write_fifo(RP2040PioMachine *sm, uint32_t value)
++{
++    if (sm->tx.len == rp2040_pio_tx_depth(sm)) {
++        rp2040_pio_run(sm);
++        if (sm->tx.len == rp2040_pio_tx_depth(sm)) {
++            return false;
++        }
++    }
++    rp2040_pio_push(&sm->tx, value);
++    return true;
++}
++
++static uint32_t rp2040_pio_read_fifo(RP2040PioMachine *sm)
++{
++    uint32_t value = rp2040_pio_pop(&sm->rx);
++
++    if (sm->isr_full) {
++        rp2040_pio_push(&sm->rx, sm->isr);
++        sm->isr_full = false;
++    }
++    return value;
++}
++
++/* After reading, a state machine that had no space can go on */
++static void rp2040_pio_after_read(RP2040PioMachine *sm)
++{
++    RP2040PioState *s = sm->pio;
++
++    rp2040_pio_run(sm);
++    if (!sm->running && s->dma && sm->tx.len < rp2040_pio_tx_depth(sm)) {
++        rp2040_dma_fifo_ready(s->dma, s->first_dreq + sm->index);
++    }
++}
++
++static uint32_t rp2040_pio_dma_write(void *opaque, const uint32_t *data,
++                                     uint32_t count)
++{
++    RP2040PioMachine *sm = opaque;
++    uint32_t i;
++
++    for (i = 0; i < count && rp2040_pio_write_fifo(sm, data[i]); i++) {
++        ;
++    }
++    rp2040_pio_run(sm);
++    rp2040_pio_update_irq(sm->pio);
++    return i;
++}
++
++static uint32_t rp2040_pio_dma_read(void *opaque, uint32_t *data,
++                                    uint32_t count)
++{
++    RP2040PioMachine *sm = opaque;
++    uint32_t i;
++
++    for (i = 0; i < count && sm->rx.len != 0; i++) {
++        data[i] = rp2040_pio_read_fifo(sm);
++    }
++    if (i != 0) {
++        rp2040_pio_after_read(sm);
++        rp2040_pio_update_irq(sm->pio);
++    }
++    return i;
++}
++
++void rp2040_pio_connect_dma(RP2040PioState *s, RP2040DmaState *dma,
++                            unsigned first_dreq)
++{
++    hwaddr base = s->iomem.addr;
++    int i;
++
++    s->dma = dma;
++    s->first_dreq = first_dreq;
++    for (i = 0; i < NUM_MACHINES; i++) {
++        rp2040_dma_set_fifo(dma, first_dreq + i, base + PIO_TXF0 + i * 4,
++                            rp2040_pio_dma_write, NULL, &s->sm[i]);
++        rp2040_dma_set_fifo(dma, first_dreq + NUM_MACHINES + i,
++                            base + PIO_RXF0 + i * 4,
++                            NULL, rp2040_pio_dma_read, &s->sm[i]);
++    }
++    rp2040_pio_update_programs(s);
++}
++
++static void rp2040_pio_clear_fifos(RP2040PioMachine *sm)
++{
++    sm->tx.head = 0;
++    sm->tx.len = 0;
++    sm->rx.head = 0;
++    sm->rx.len = 0;
++}
++
++static uint32_t rp2040_pio_fstat(RP2040PioState *s)
++{
++    uint32_t value = 0;
++    int i;
++
++    for (i = 0; i < NUM_MACHINES; i++) {
++        RP2040PioMachine *sm = &s->sm[i];
++
++        value |= (sm->rx.len == rp2040_pio_rx_depth(sm)) << i;
++        value |= (sm->rx.len == 0) << (i + 8);
++        value |= (sm->tx.len == rp2040_pio_tx_depth(sm)) << (i + 16);
++        value |= (sm->tx.len == 0) << (i + 24);
++    }
++    return value;
++}
++
++static uint32_t rp2040_pio_sm_read(RP2040PioMachine *sm, hwaddr offset)
++{
++    switch (offset) {
++    case SM_CLKDIV:
++        return sm->clkdiv;
++    case SM_EXECCTRL:
++        return sm->execctrl;
++    case SM_SHIFTCTRL:
++        return sm->shiftctrl;
++    case SM_ADDR:
++        return sm->pc;
++    case SM_INSTR:
++        return sm->instr;
++    default:
++        return sm->pinctrl;
++    }
++}
++
++static uint64_t rp2040_pio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RP2040PioState *s = opaque;
++    hwaddr offset = addr & 0xffc;
++    uint32_t value = 0;
++    int i;
++
++    switch (offset) {
++    case PIO_CTRL:
++        value = s->ctrl;
++        break;
++    case PIO_FSTAT:
++        value = rp2040_pio_fstat(s);
++        break;
++    case PIO_FDEBUG:
++        /* A machine without data to send sets its flag again at once */
++        for (i = 0; i < NUM_MACHINES; i++) {
++            if (rp2040_pio_enabled(&s->sm[i]) && s->sm[i].tx.len == 0) {
++                s->fdebug |= BIT(FDEBUG_TXSTALL_SHIFT + i);
++            }
++        }
++        value = s->fdebug;
++        break;
++    case PIO_FLEVEL:
++        for (i = 0; i < NUM_MACHINES; i++) {
++            value |= (s->sm[i].tx.len | s->sm[i].rx.len << 4) << (i * 8);
++        }
++        break;
++    case PIO_RXF0 ... PIO_RXF3:
++        i = (offset - PIO_RXF0) / 4;
++        if (s->sm[i].rx.len == 0) {
++            s->fdebug |= BIT(FDEBUG_RXUNDER_SHIFT + i);
++            break;
++        }
++        value = rp2040_pio_read_fifo(&s->sm[i]);
++        rp2040_pio_after_read(&s->sm[i]);
++        rp2040_pio_update_irq(s);
++        break;
++    case PIO_IRQ:
++        value = s->irq_flags;
++        break;
++    case PIO_INPUT_SYNC_BYPASS:
++        value = s->input_sync_bypass;
++        break;
++    case PIO_DBG_CFGINFO:
++        value = CFGINFO_VALUE;
++        break;
++    case PIO_SM0 ... PIO_SM_END - 4:
++        offset -= PIO_SM0;
++        value = rp2040_pio_sm_read(&s->sm[offset / SM_SIZE], offset % SM_SIZE);
++        break;
++    case PIO_INTR:
++        value = rp2040_pio_intr(s);
++        break;
++    case PIO_INTE0:
++    case PIO_INTE1:
++        value = s->inte[offset == PIO_INTE1];
++        break;
++    case PIO_INTF0:
++    case PIO_INTF1:
++        value = s->intf[offset == PIO_INTF1];
++        break;
++    case PIO_INTS0:
++    case PIO_INTS1:
++        value = rp2040_pio_ints(s, offset == PIO_INTS1);
++        break;
++    case PIO_TXF0 ... PIO_TXF3:
++    case PIO_IRQ_FORCE:
++    case PIO_INSTR_MEM0 ... PIO_INSTR_MEM31:
++        /* Can only be written */
++        break;
++    case PIO_DBG_PADOUT:
++    case PIO_DBG_PADOE:
++        qemu_log_mask(LOG_UNIMP, "rp2040.pio: levels of pins are not known\n");
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        break;
++    }
++    return value >> ((addr & 3) * 8);
++}
++
++static void rp2040_pio_sm_write(RP2040PioMachine *sm, hwaddr offset,
++                                uint32_t value, hwaddr alias)
++{
++    uint32_t old;
++
++    switch (offset) {
++    case SM_CLKDIV:
++        sm->clkdiv = rp2040_atomic_update(sm->clkdiv, value, alias) &
++                     0xffffff00;
++        break;
++    case SM_EXECCTRL:
++        sm->execctrl = rp2040_atomic_update(sm->execctrl, value, alias) &
++                       EXECCTRL_WRITABLE;
++        break;
++    case SM_SHIFTCTRL:
++        old = sm->shiftctrl;
++        sm->shiftctrl = rp2040_atomic_update(old, value, alias) &
++                        SHIFTCTRL_WRITABLE;
++        if ((old ^ sm->shiftctrl) & SHIFTCTRL_JOIN_MASK) {
++            rp2040_pio_clear_fifos(sm);
++        }
++        break;
++    case SM_INSTR:
++        /* Runs once. Pins that software sets this way have no effect here. */
++        sm->instr = rp2040_atomic_update(sm->instr, value, alias) & 0xffff;
++        if (INSTR_OPCODE(sm->instr) == OPCODE_JMP) {
++            sm->pc = extract32(sm->instr, 0, 5);
++        } else if (INSTR_OPCODE(sm->instr) != OPCODE_SET) {
++            qemu_log_mask(LOG_UNIMP, "rp2040.pio: instruction 0x%04x is not "
++                          "run\n", sm->instr);
++        }
++        return;
++    case SM_PINCTRL:
++        sm->pinctrl = rp2040_atomic_update(sm->pinctrl, value, alias);
++        break;
++    default:
++        return;
++    }
++    rp2040_pio_update_program(sm);
++}
++
++static void rp2040_pio_write(void *opaque, hwaddr addr, uint64_t value64,
++                             unsigned size)
++{
++    RP2040PioState *s = opaque;
++    hwaddr alias = addr & RP2040_ATOMIC_ALIAS_MASK;
++    hwaddr offset = addr & 0xffc;
++    uint32_t value = value64;
++    int i;
++
++    /* The bus repeats small values over all of its 32 bits */
++    if (size == 1) {
++        value = (value & 0xff) * 0x01010101;
++    } else if (size == 2) {
++        value = (value & 0xffff) * 0x00010001;
++    }
++
++    switch (offset) {
++    case PIO_CTRL:
++        value = rp2040_atomic_update(s->ctrl, value, alias);
++        s->ctrl = value & 0xf;
++        for (i = 0; i < NUM_MACHINES; i++) {
++            if (value & BIT(i + 4)) {
++                s->sm[i].isr_full = false;
++            }
++            s->sm[i].unknown_logged = false;
++            rp2040_pio_run(&s->sm[i]);
++        }
++        break;
++    case PIO_FDEBUG:
++        if (alias != RP2040_ATOMIC_CLR) {
++            s->fdebug &= ~(value & FDEBUG_MASK);
++        }
++        break;
++    case PIO_TXF0 ... PIO_TXF3:
++        i = (offset - PIO_TXF0) / 4;
++        if (rp2040_pio_write_fifo(&s->sm[i], value)) {
++            rp2040_pio_run(&s->sm[i]);
++        } else {
++            s->fdebug |= BIT(FDEBUG_TXOVER_SHIFT + i);
++        }
++        break;
++    case PIO_IRQ:
++        s->irq_flags &= ~value;
++        break;
++    case PIO_IRQ_FORCE:
++        s->irq_flags |= value & 0xff;
++        break;
++    case PIO_INPUT_SYNC_BYPASS:
++        s->input_sync_bypass = rp2040_atomic_update(s->input_sync_bypass,
++                                                    value, alias);
++        break;
++    case PIO_INSTR_MEM0 ... PIO_INSTR_MEM31:
++        s->program[(offset - PIO_INSTR_MEM0) / 4] = value;
++        rp2040_pio_update_programs(s);
++        break;
++    case PIO_SM0 ... PIO_SM_END - 4:
++        offset -= PIO_SM0;
++        rp2040_pio_sm_write(&s->sm[offset / SM_SIZE], offset % SM_SIZE, value,
++                            alias);
++        break;
++    case PIO_INTE0:
++    case PIO_INTE1:
++        i = offset == PIO_INTE1;
++        s->inte[i] = rp2040_atomic_update(s->inte[i], value, alias) &
++                     INTR_MASK;
++        break;
++    case PIO_INTF0:
++    case PIO_INTF1:
++        i = offset == PIO_INTF1;
++        s->intf[i] = rp2040_atomic_update(s->intf[i], value, alias) &
++                     INTR_MASK;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        break;
++    }
++    rp2040_pio_update_irq(s);
++}
++
++static const MemoryRegionOps rp2040_pio_ops = {
++    .read = rp2040_pio_read,
++    .write = rp2040_pio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void rp2040_pio_reset(DeviceState *dev)
++{
++    RP2040PioState *s = RP2040_PIO(dev);
++    int i;
++
++    memset(s->program, 0, sizeof(s->program));
++    for (i = 0; i < NUM_MACHINES; i++) {
++        RP2040PioMachine *sm = &s->sm[i];
++
++        sm->clkdiv = 0x00010000;
++        sm->execctrl = 0x0001f000;
++        sm->shiftctrl = 0x000c0000;
++        sm->pinctrl = 0x14000000;
++        sm->instr = 0;
++        sm->pc = 0;
++        sm->isr = 0;
++        sm->isr_full = false;
++        sm->unknown_logged = false;
++        rp2040_pio_clear_fifos(sm);
++    }
++    s->ctrl = 0;
++    s->fdebug = 0;
++    s->irq_flags = 0;
++    s->input_sync_bypass = 0;
++    memset(s->inte, 0, sizeof(s->inte));
++    memset(s->intf, 0, sizeof(s->intf));
++    rp2040_pio_update_programs(s);
++    rp2040_pio_update_irq(s);
++}
++
++static void rp2040_pio_init(Object *obj)
++{
++    RP2040PioState *s = RP2040_PIO(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++    int i;
++
++    memory_region_init_io(&s->iomem, obj, &rp2040_pio_ops, s,
++                          TYPE_RP2040_PIO, RP2040_PIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    for (i = 0; i < RP2040_PIO_NUM_IRQS; i++) {
++        sysbus_init_irq(sbd, &s->irq[i]);
++    }
++    for (i = 0; i < NUM_MACHINES; i++) {
++        s->sm[i].pio = s;
++        s->sm[i].index = i;
++    }
++    s->clk = qdev_init_clock_in(DEVICE(obj), "clk", rp2040_pio_clock_update,
++                                s, ClockUpdate);
++    s->ssi = ssi_create_bus(DEVICE(obj), "ssi");
++}
++
++static int rp2040_pio_post_load(void *opaque, int version_id)
++{
++    RP2040PioState *s = opaque;
++    int i;
++
++    for (i = 0; i < NUM_MACHINES; i++) {
++        RP2040PioMachine *sm = &s->sm[i];
++
++        if (sm->tx.head >= ARRAY_SIZE(sm->tx.data) ||
++            sm->rx.head >= ARRAY_SIZE(sm->rx.data) ||
++            sm->tx.len > rp2040_pio_tx_depth(sm) ||
++            sm->rx.len > rp2040_pio_rx_depth(sm)) {
++            return -EINVAL;
++        }
++    }
++    rp2040_pio_update_programs(s);
++    return 0;
++}
++
++static const VMStateDescription rp2040_pio_fifo_vmstate = {
++    .name = "rp2040-pio-fifo",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(data, RP2040PioFifo, 2 * RP2040_PIO_FIFO_DEPTH),
++        VMSTATE_UINT32(head, RP2040PioFifo),
++        VMSTATE_UINT32(len, RP2040PioFifo),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription rp2040_pio_machine_vmstate = {
++    .name = "rp2040-pio-machine",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(clkdiv, RP2040PioMachine),
++        VMSTATE_UINT32(execctrl, RP2040PioMachine),
++        VMSTATE_UINT32(shiftctrl, RP2040PioMachine),
++        VMSTATE_UINT32(pinctrl, RP2040PioMachine),
++        VMSTATE_UINT32(instr, RP2040PioMachine),
++        VMSTATE_UINT32(pc, RP2040PioMachine),
++        VMSTATE_STRUCT(tx, RP2040PioMachine, 1, rp2040_pio_fifo_vmstate,
++                       RP2040PioFifo),
++        VMSTATE_STRUCT(rx, RP2040PioMachine, 1, rp2040_pio_fifo_vmstate,
++                       RP2040PioFifo),
++        VMSTATE_UINT32(isr, RP2040PioMachine),
++        VMSTATE_BOOL(isr_full, RP2040PioMachine),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription rp2040_pio_vmstate = {
++    .name = TYPE_RP2040_PIO,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = rp2040_pio_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_CLOCK(clk, RP2040PioState),
++        VMSTATE_STRUCT_ARRAY(sm, RP2040PioState, RP2040_PIO_NUM_MACHINES, 1,
++                             rp2040_pio_machine_vmstate, RP2040PioMachine),
++        VMSTATE_UINT16_ARRAY(program, RP2040PioState,
++                             RP2040_PIO_NUM_INSTRUCTIONS),
++        VMSTATE_UINT32(ctrl, RP2040PioState),
++        VMSTATE_UINT32(fdebug, RP2040PioState),
++        VMSTATE_UINT32(irq_flags, RP2040PioState),
++        VMSTATE_UINT32(input_sync_bypass, RP2040PioState),
++        VMSTATE_UINT32_ARRAY(inte, RP2040PioState, RP2040_PIO_NUM_IRQS),
++        VMSTATE_UINT32_ARRAY(intf, RP2040PioState, RP2040_PIO_NUM_IRQS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void rp2040_pio_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, rp2040_pio_reset);
++    dc->vmsd = &rp2040_pio_vmstate;
++}
++
++static const TypeInfo rp2040_pio_info = {
++    .name          = TYPE_RP2040_PIO,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(RP2040PioState),
++    .instance_init = rp2040_pio_init,
++    .class_init    = rp2040_pio_class_init,
++};
++
++static void rp2040_pio_register_types(void)
++{
++    type_register_static(&rp2040_pio_info);
++}
++type_init(rp2040_pio_register_types)
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index b1b3b12..164e40b 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2297,7 +2297,8 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+     }
+ 
+     if (sd_is_spi(sd)) {
+-        sd->state = sd_ready_state;
++        /* Without addresses to assign, the card accepts all commands now */
++        sd->state = sd_transfer_state;
+         return sd_r1;
+     } else {
+         if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {
+diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
+index a3a9f0c..133923a 100644
+--- a/hw/sd/ssi-sd.c
++++ b/hw/sd/ssi-sd.c
+@@ -109,6 +109,10 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+             s->mode = SSI_SD_CMD;
+             /* There must be at least one byte delay before the card responds */
+             s->stopping = 1;
++            /* The next block starts anew if this one was not complete */
++            s->read_bytes = 0;
++            s->response_pos = 0;
++            s->crc16 = 0;
+         }
+     }
+ 
+diff --git a/hw/ssi/rp2040_xip.c b/hw/ssi/rp2040_xip.c
+index 7386297..d6e2d4c 100644
+--- a/hw/ssi/rp2040_xip.c
++++ b/hw/ssi/rp2040_xip.c
+@@ -335,14 +335,34 @@ static void rp2040_xip_reset_tx(RP2040XipState *s)
+     s->ssi_bulk_remaining = 0;
+ }
+ 
+-static bool rp2040_xip_writeback(RP2040XipState *s, Error **errp)
++static bool rp2040_xip_writeback(RP2040XipState *s, hwaddr addr, hwaddr size,
++                                 Error **errp)
+ {
+     g_autoptr(GError) gerr = NULL;
++    int fd;
+ 
+     if (!s->flash_file || !*s->flash_file) {
+         return true;
+     }
+ 
++    /* Once the file has all of the flash, only write what changed */
++    if (s->flash_file_complete) {
++        bool ok;
++
++        fd = qemu_open(s->flash_file, O_WRONLY | O_BINARY, errp);
++        if (fd < 0) {
++            return false;
++        }
++        ok = lseek(fd, addr, SEEK_SET) == addr &&
++             qemu_write_full(fd, s->storage + addr, size) == size;
++        if (!ok) {
++            error_setg_errno(errp, errno, "could not write flash file '%s'",
++                             s->flash_file);
++        }
++        qemu_close(fd);
++        return ok;
++    }
++
+     if (!g_file_set_contents(s->flash_file, (const char *)s->storage,
+                              s->flash_size, &gerr)) {
+         error_setg(errp, "could not write flash file '%s': %s",
+@@ -350,14 +370,16 @@ static bool rp2040_xip_writeback(RP2040XipState *s, Error **errp)
+         return false;
+     }
+ 
++    s->flash_file_complete = true;
+     return true;
+ }
+ 
+-static void rp2040_xip_writeback_or_warn(RP2040XipState *s)
++static void rp2040_xip_writeback_or_warn(RP2040XipState *s, hwaddr addr,
++                                         hwaddr size)
+ {
+     Error *local_err = NULL;
+ 
+-    if (!rp2040_xip_writeback(s, &local_err)) {
++    if (!rp2040_xip_writeback(s, addr, size, &local_err)) {
+         warn_report_err(local_err);
+     }
+ }
+@@ -471,7 +493,7 @@ static void rp2040_xip_program(RP2040XipState *s)
+     }
+ 
+     rp2040_xip_changed(s, addr, data_len);
+-    rp2040_xip_writeback_or_warn(s);
++    rp2040_xip_writeback_or_warn(s, addr, data_len);
+     rp2040_xip_set_busy(s, true);
+ }
+ 
+@@ -503,7 +525,7 @@ static void rp2040_xip_erase(RP2040XipState *s)
+     erase_len = MIN(FLASH_SECTOR_SIZE, s->flash_size - base);
+     memset(&s->storage[base], 0xff, erase_len);
+     rp2040_xip_changed(s, base, erase_len);
+-    rp2040_xip_writeback_or_warn(s);
++    rp2040_xip_writeback_or_warn(s, base, erase_len);
+     rp2040_xip_set_busy(s, true);
+ }
+ 
+@@ -1276,7 +1298,7 @@ void rp2040_xip_load_image(RP2040XipState *s, const char *filename,
+             return;
+         }
+         rp2040_xip_changed(s, 0, s->flash_size);
+-        rp2040_xip_writeback(s, errp);
++        rp2040_xip_writeback(s, 0, s->flash_size, errp);
+         return;
+     }
+ 
+@@ -1289,7 +1311,7 @@ void rp2040_xip_load_image(RP2040XipState *s, const char *filename,
+             return;
+         }
+         rp2040_xip_changed(s, 0, s->flash_size);
+-        rp2040_xip_writeback(s, errp);
++        rp2040_xip_writeback(s, 0, s->flash_size, errp);
+         return;
+     }
+ 
+@@ -1302,7 +1324,7 @@ void rp2040_xip_load_image(RP2040XipState *s, const char *filename,
+         return;
+     }
+     rp2040_xip_changed(s, 0, s->flash_size);
+-    rp2040_xip_writeback(s, errp);
++    rp2040_xip_writeback(s, 0, s->flash_size, errp);
+ }
+ 
+ bool rp2040_xip_flash_range_erase(RP2040XipState *s, uint32_t flash_offs,
+@@ -1331,7 +1353,7 @@ bool rp2040_xip_flash_range_erase(RP2040XipState *s, uint32_t flash_offs,
+ 
+     memset(s->storage + flash_offs, 0xff, count);
+     rp2040_xip_changed(s, flash_offs, count);
+-    return rp2040_xip_writeback(s, errp);
++    return rp2040_xip_writeback(s, 0, s->flash_size, errp);
+ }
+ 
+ bool rp2040_xip_flash_range_program(RP2040XipState *s, uint32_t flash_offs,
+@@ -1364,7 +1386,7 @@ bool rp2040_xip_flash_range_program(RP2040XipState *s, uint32_t flash_offs,
+     }
+ 
+     rp2040_xip_changed(s, flash_offs, count);
+-    return rp2040_xip_writeback(s, errp);
++    return rp2040_xip_writeback(s, 0, s->flash_size, errp);
+ }
+ 
+ static void rp2040_xip_realize(DeviceState *dev, Error **errp)
+diff --git a/include/hw/arm/rp2040.h b/include/hw/arm/rp2040.h
+index ca2899b..3e4cf3a 100644
+--- a/include/hw/arm/rp2040.h
++++ b/include/hw/arm/rp2040.h
+@@ -20,6 +20,7 @@
+ #include "hw/misc/rp2040_iobank0.h"
+ #include "hw/misc/rp2040_ioqspi.h"
+ #include "hw/misc/rp2040_pads.h"
++#include "hw/misc/rp2040_pio.h"
+ #include "hw/misc/rp2040_pll.h"
+ #include "hw/misc/rp2040_psm.h"
+ #include "hw/misc/rp2040_resets.h"
+@@ -70,6 +71,7 @@ struct RP2040State {
+     PL011State uart[2];
+     RP2040AdcState adc;
+     RP2040SpiState spi[2];
++    RP2040PioState pio[2];
+     RP2040BusCtrlState busctrl;
+     RP2040ClocksState clocks;
+     RP2040DmaState dma;
+diff --git a/include/hw/dma/rp2040_dma.h b/include/hw/dma/rp2040_dma.h
+index bc377d4..01d1ebf 100644
+--- a/include/hw/dma/rp2040_dma.h
++++ b/include/hw/dma/rp2040_dma.h
+@@ -22,6 +22,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP2040DmaState, RP2040_DMA)
+ #define RP2040_DMA_NUM_DREQS 64
+ #define RP2040_DMA_NUM_TIMERS 4
+ 
++#define RP2040_DREQ_PIO0_TX0 0
++#define RP2040_DREQ_PIO1_TX0 8
+ #define RP2040_DREQ_SPI0_TX 16
+ #define RP2040_DREQ_SPI1_TX 18
+ #define RP2040_DREQ_UART0_TX 20
+@@ -45,9 +47,26 @@ typedef struct RP2040DmaChannel {
+     uint32_t ctrl;
+     bool paced_nyi_logged;
+     bool block_active;
++    bool block_ended; /* The time below is in the past */
+     int64_t block_end_ns;
+ } RP2040DmaChannel;
+ 
++/*
++ * Moves up to count values between a channel and the FIFO of a peripheral, and
++ * returns how many it did. Values fill the 32 bits of the bus.
++ */
++typedef uint32_t (*RP2040DmaFifoWrite)(void *opaque, const uint32_t *data,
++                                       uint32_t count);
++typedef uint32_t (*RP2040DmaFifoRead)(void *opaque, uint32_t *data,
++                                      uint32_t count);
++
++typedef struct RP2040DmaFifo {
++    hwaddr addr;
++    RP2040DmaFifoWrite write;
++    RP2040DmaFifoRead read;
++    void *opaque;
++} RP2040DmaFifo;
++
+ typedef struct RP2040DmaPacingTimer {
+     void *dma;
+     QEMUTimer *timer;
+@@ -67,6 +86,10 @@ struct RP2040DmaState {
+     QEMUTimer *block_timer;
+     bool block_servicing;
+     int64_t block_now_ns;
++    /* While data moves for a block: when that block will end */
++    bool block_moving;
++    int64_t block_moving_end_ns;
++    RP2040DmaFifo fifo[RP2040_DMA_NUM_DREQS];
+     uint64_t dreq_period_ps[RP2040_DMA_NUM_DREQS];
+ 
+     RP2040DmaChannel chan[RP2040_DMA_NUM_CHANNELS];
+@@ -93,4 +116,17 @@ struct RP2040DmaState {
+ void rp2040_dma_set_dreq_period(RP2040DmaState *s, unsigned dreq,
+                                 uint64_t period_ps);
+ 
++/*
++ * Connects the FIFO behind a DREQ, with either write or read. Writing also
++ * needs a period. A peripheral that answers what it is sent, such as an SPI
++ * controller, can then be read by a second channel, which finishes at the same
++ * time as the one that sends.
++ */
++void rp2040_dma_set_fifo(RP2040DmaState *s, unsigned dreq, hwaddr addr,
++                         RP2040DmaFifoWrite write, RP2040DmaFifoRead read,
++                         void *opaque);
++
++/* Tells that a FIFO has data again, or space for it */
++void rp2040_dma_fifo_ready(RP2040DmaState *s, unsigned dreq);
++
+ #endif
+diff --git a/include/hw/misc/rp2040_pio.h b/include/hw/misc/rp2040_pio.h
+new file mode 100644
+index 0000000..af5977f
+--- /dev/null
++++ b/include/hw/misc/rp2040_pio.h
+@@ -0,0 +1,78 @@
++/*
++ * RP2040 programmable I/O block
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_RP2040_PIO_H
++#define HW_MISC_RP2040_PIO_H
++
++#include "hw/core/clock.h"
++#include "hw/core/sysbus.h"
++#include "hw/dma/rp2040_dma.h"
++#include "hw/ssi/ssi.h"
++#include "qom/object.h"
++
++#define TYPE_RP2040_PIO "rp2040-pio"
++OBJECT_DECLARE_SIMPLE_TYPE(RP2040PioState, RP2040_PIO)
++
++#define RP2040_PIO0_BASE 0x50200000
++#define RP2040_PIO1_BASE 0x50300000
++#define RP2040_PIO_SIZE  0x4000
++#define RP2040_PIO_NUM_MACHINES 4
++#define RP2040_PIO_NUM_INSTRUCTIONS 32
++#define RP2040_PIO_NUM_IRQS 2
++#define RP2040_PIO_FIFO_DEPTH 4
++
++typedef struct RP2040PioFifo {
++    uint32_t data[2 * RP2040_PIO_FIFO_DEPTH]; /* Joined FIFOs hold twice */
++    uint32_t head;
++    uint32_t len;
++} RP2040PioFifo;
++
++typedef struct RP2040PioMachine {
++    struct RP2040PioState *pio;
++    unsigned index;
++
++    uint32_t clkdiv;
++    uint32_t execctrl;
++    uint32_t shiftctrl;
++    uint32_t pinctrl;
++    uint32_t instr;
++    uint32_t pc;
++    RP2040PioFifo tx;
++    RP2040PioFifo rx;
++    /* Received data that waits for space in the FIFO */
++    uint32_t isr;
++    bool isr_full;
++    /* Cycles that a byte takes, or 0 if the program is not known */
++    uint32_t cycles_per_byte;
++    bool running;
++    bool unknown_logged;
++} RP2040PioMachine;
++
++struct RP2040PioState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq[RP2040_PIO_NUM_IRQS];
++    Clock *clk;
++    SSIBus *ssi;
++    RP2040DmaState *dma;
++    unsigned first_dreq;
++
++    RP2040PioMachine sm[RP2040_PIO_NUM_MACHINES];
++    uint16_t program[RP2040_PIO_NUM_INSTRUCTIONS];
++    uint32_t ctrl;
++    uint32_t fdebug;
++    uint32_t irq_flags;
++    uint32_t input_sync_bypass;
++    uint32_t inte[RP2040_PIO_NUM_IRQS];
++    uint32_t intf[RP2040_PIO_NUM_IRQS];
++};
++
++/* The transmitters use four DREQs from first_dreq on, the receivers the next */
++void rp2040_pio_connect_dma(RP2040PioState *s, RP2040DmaState *dma,
++                            unsigned first_dreq);
++
++#endif
+diff --git a/include/hw/ssi/rp2040_xip.h b/include/hw/ssi/rp2040_xip.h
+index f06f90b..a9f1559 100644
+--- a/include/hw/ssi/rp2040_xip.h
++++ b/include/hw/ssi/rp2040_xip.h
+@@ -41,6 +41,7 @@ struct RP2040XipState {
+ 
+     uint32_t flash_size;
+     char *flash_file;
++    bool flash_file_complete; /* Has everything that the flash has */
+     uint64_t flash_uid;
+     uint8_t *storage;
+     bool xip_writable;
+diff --git a/tests/qtest/gametiger-v3-test.c b/tests/qtest/gametiger-v3-test.c
+index 08d9f54..fe956be 100644
+--- a/tests/qtest/gametiger-v3-test.c
++++ b/tests/qtest/gametiger-v3-test.c
+@@ -12,6 +12,7 @@
+ #define SPI0            0x4003c000
+ #define ADC             0x4004c000
+ #define DMA             0x50000000
++#define PIO0            0x50200000
+ #define SIO             0xd0000000
+ #define ALIAS_SET       0x2000
+ 
+@@ -24,12 +25,16 @@
+ #define AL3_READ_TRIG   0x3c
+ #define DMA_INTR        (DMA + 0x400)
+ #define DMA_TIMER0      (DMA + 0x420)
++#define DMA_SNIFF_CTRL  (DMA + 0x434)
++#define DMA_SNIFF_DATA  (DMA + 0x438)
+ #define DMA_ABORT       (DMA + 0x444)
+ 
+ #define CTRL_EN         1
+ #define CTRL_SIZE(n)    ((n) << 2)
+ #define CTRL_INCR_READ  (1 << 4)
+ #define CTRL_INCR_WRITE (1 << 5)
++#define CTRL_RING(n)    ((n) << 6)
++#define CTRL_SNIFF      (1 << 23)
+ #define CTRL_CHAIN(n)   ((n) << 11)
+ #define CTRL_TREQ(n)    ((n) << 15)
+ #define CTRL_BUSY       (1 << 24)
+@@ -129,6 +134,78 @@ static void test_list(void)
+     qtest_quit(qts);
+ }
+ 
++/* Software starts each block a bit late, as it does for sound */
++static void test_late(void)
++{
++    QTestState *qts = start();
++    const uint32_t ctrl = CTRL_EN | CTRL_SIZE(1) | CTRL_INCR_READ |
++                          CTRL_CHAIN(0) | CTRL_TREQ(TREQ_TIMER0);
++    int i;
++
++    /* Blocks of 10 ms: 60 transfers in 1000 cycles of 6 MHz each */
++    qtest_writel(qts, DMA_TIMER0, 1 << 16 | 1000);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, SRAM + 0x1000);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 60);
++    qtest_writel(qts, DMA_CH(0) + AL1_CTRL, ctrl);
++    qtest_writel(qts, DMA_CH(0) + AL3_READ_TRIG, SRAM);
++    for (i = 0; i < 5; i++) {
++        qtest_clock_step(qts, (i == 0 ? 12 : 10) * 1000 * 1000);
++        g_assert_false(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++        qtest_writel(qts, DMA_CH(0) + AL3_READ_TRIG, SRAM);
++    }
++    /* A real pause is not made up for */
++    qtest_clock_step(qts, 60 * 1000 * 1000);
++    qtest_writel(qts, DMA_CH(0) + AL3_READ_TRIG, SRAM);
++    qtest_clock_step(qts, 9 * 1000 * 1000);
++    g_assert_true(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_quit(qts);
++}
++
++static uint16_t crc16(const uint8_t *data, int size)
++{
++    uint16_t crc = 0;
++    int bit;
++
++    while (size--) {
++        crc ^= *data++ << 8;
++        for (bit = 0; bit < 8; bit++) {
++            crc = crc << 1 ^ (crc & 0x8000 ? 0x1021 : 0);
++        }
++    }
++    return crc;
++}
++
++/* Copies out of a ring, across its end, with a checksum */
++static void test_ring(void)
++{
++    QTestState *qts = start();
++    uint8_t ring[256], expected[200], copy[200];
++    int i;
++
++    for (i = 0; i < sizeof(ring); i++) {
++        ring[i] = i * 7 + 3;
++    }
++    for (i = 0; i < sizeof(expected); i++) {
++        expected[i] = ring[(150 + i) % sizeof(ring)];
++    }
++    qtest_memwrite(qts, SRAM + 0x1000, ring, sizeof(ring));
++    qtest_writel(qts, DMA_SNIFF_CTRL, 1 | 2 << 5);
++    qtest_writel(qts, DMA_SNIFF_DATA, 0);
++    qtest_writel(qts, DMA_CH(0) + READ_ADDR, SRAM + 0x1000 + 150);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, SRAM + 0x2001);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, sizeof(copy));
++    qtest_writel(qts, DMA_CH(0) + CTRL_TRIG, CTRL_EN | CTRL_SIZE(0) |
++                 CTRL_INCR_READ | CTRL_INCR_WRITE | CTRL_RING(8) | CTRL_SNIFF |
++                 CTRL_CHAIN(0) | CTRL_TREQ(TREQ_FORCE));
++    qtest_memread(qts, SRAM + 0x2001, copy, sizeof(copy));
++    g_assert_cmpmem(copy, sizeof(copy), expected, sizeof(expected));
++    g_assert_cmphex(qtest_readl(qts, DMA_SNIFF_DATA), ==,
++                    crc16(expected, sizeof(expected)));
++    g_assert_cmphex(qtest_readl(qts, DMA_CH(0) + READ_ADDR), ==,
++                    SRAM + 0x1000 + 150 + 200 - 256);
++    qtest_quit(qts);
++}
++
+ static void test_abort(void)
+ {
+     QTestState *qts = start();
+@@ -169,6 +246,191 @@ static void test_spi(void)
+     qtest_quit(qts);
+ }
+ 
++#define CARD_CS     (1 << 25)
++#define SECTORS     (64 * 1024 * 1024 / 512)
++#define TREQ_PIO_TX 0
++#define TREQ_PIO_RX 4
++
++/* The program of the firmware, at an offset, with 4 cycles for each bit */
++static void start_card(QTestState *qts)
++{
++    qtest_writel(qts, SIO + 0x14, CARD_CS);
++    qtest_writel(qts, SIO + 0x24, CARD_CS);
++    qtest_writel(qts, PIO0 + 0x48 + 5 * 4, 0x6101);
++    qtest_writel(qts, PIO0 + 0x48 + 6 * 4, 0x5101);
++    qtest_writel(qts, PIO0 + 0xc8, 1 << 16);
++    qtest_writel(qts, PIO0 + 0xcc, 5 << 7 | 6 << 12);
++    qtest_writel(qts, PIO0 + 0xd0, 8 << 20 | 8 << 25 | 3 << 16);
++    qtest_writel(qts, PIO0 + 0xdc, 1 << 29 | 1 << 20);
++    qtest_writel(qts, PIO0 + 0xd8, 5);
++    g_assert_cmpuint(qtest_readl(qts, PIO0 + 0xd4), ==, 5);
++    qtest_writel(qts, PIO0 + ALIAS_SET, 1);
++}
++
++static uint8_t transfer(QTestState *qts, uint8_t value)
++{
++    qtest_writeb(qts, PIO0 + 0x10, value);
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x04) & 0x100, ==, 0);
++    return qtest_readl(qts, PIO0 + 0x20);
++}
++
++static uint8_t command(QTestState *qts, uint8_t number, uint32_t argument)
++{
++    uint8_t response = 0xff;
++    int i;
++
++    transfer(qts, 0xff);
++    transfer(qts, 0x40 | number);
++    for (i = 24; i >= 0; i -= 8) {
++        transfer(qts, argument >> i);
++    }
++    transfer(qts, number == 0 ? 0x95 : number == 8 ? 0x87 : 0xff);
++    for (i = 0; i < 10 && (response & 0x80); i++) {
++        response = transfer(qts, 0xff);
++    }
++    return response;
++}
++
++static void wait_token(QTestState *qts)
++{
++    uint8_t token = 0xff;
++    int i;
++
++    for (i = 0; i < 10 && token == 0xff; i++) {
++        token = transfer(qts, 0xff);
++    }
++    g_assert_cmphex(token, ==, 0xfe);
++}
++
++/* Reads a sector with two channels: one sends ones, the other receives */
++static void read_sector(QTestState *qts, uint8_t *data)
++{
++    uint8_t high;
++
++    wait_token(qts);
++    qtest_writeb(qts, SRAM + 0x100, 0xff);
++    qtest_writel(qts, DMA_SNIFF_CTRL, 1 | 1 << 1 | 2 << 5);
++    qtest_writel(qts, DMA_SNIFF_DATA, 0);
++    qtest_writel(qts, DMA_CH(1) + READ_ADDR, PIO0 + 0x20);
++    qtest_writel(qts, DMA_CH(1) + WRITE_ADDR, SRAM + 0x1001);
++    qtest_writel(qts, DMA_CH(1) + TRANS_COUNT, 512);
++    qtest_writel(qts, DMA_CH(1) + CTRL_TRIG, CTRL_EN | CTRL_INCR_WRITE |
++                 CTRL_SNIFF | CTRL_CHAIN(1) | CTRL_TREQ(TREQ_PIO_RX));
++    g_assert_true(qtest_readl(qts, DMA_CH(1) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_writel(qts, DMA_CH(0) + READ_ADDR, SRAM + 0x100);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, PIO0 + 0x10);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 512);
++    qtest_writel(qts, DMA_CH(0) + CTRL_TRIG, CTRL_EN | CTRL_CHAIN(0) |
++                 CTRL_TREQ(TREQ_PIO_TX));
++    /* 512 * 32 cycles of 6 MHz are 2.7 ms, for both channels */
++    qtest_clock_step(qts, 2700 * 1000);
++    g_assert_true(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    g_assert_true(qtest_readl(qts, DMA_CH(1) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_clock_step(qts, 100 * 1000);
++    g_assert_false(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    g_assert_false(qtest_readl(qts, DMA_CH(1) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_memread(qts, SRAM + 0x1001, data, 512);
++    high = transfer(qts, 0xff);
++    g_assert_cmphex(high << 8 | transfer(qts, 0xff), ==, crc16(data, 512));
++    g_assert_cmphex(qtest_readl(qts, DMA_SNIFF_DATA), ==, crc16(data, 512));
++}
++
++static void test_card(void)
++{
++    g_autofree char *path = NULL;
++    uint8_t sector[512], expected[512];
++    QTestState *qts;
++    int fd, i, n;
++
++    fd = g_file_open_tmp("gametiger-card-XXXXXX", &path, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    g_assert_cmpint(ftruncate(fd, SECTORS * 512), ==, 0);
++    for (n = 0; n < 20; n++) {
++        memset(sector, n + 1, sizeof(sector));
++        sector[n] = 0;
++        g_assert_cmpint(pwrite(fd, sector, 512, n * 512), ==, 512);
++    }
++
++    qts = qtest_initf("-machine gametiger-v3 -display none "
++                      "-drive if=sd,format=raw,file=%s", path);
++    start_card(qts);
++    for (i = 0; i < 10; i++) {
++        transfer(qts, 0xff);
++    }
++    qtest_writel(qts, SIO + 0x18, CARD_CS);
++    g_assert_cmphex(command(qts, 0, 0), ==, 1);
++    g_assert_cmphex(command(qts, 8, 0x1aa), ==, 1);
++    for (i = 0; i < 4; i++) {
++        transfer(qts, 0xff);
++    }
++    g_assert_cmphex(command(qts, 55, 0), ==, 1);
++    g_assert_cmphex(command(qts, 41, 1 << 30), ==, 0);
++    /* Right after the start, before any command that reads data */
++    g_assert_cmphex(command(qts, 16, 512), ==, 0);
++
++    /* Two of many sectors, and part of the next, as when reading ahead */
++    g_assert_cmphex(command(qts, 18, 3 * 512), ==, 0);
++    for (n = 3; n < 5; n++) {
++        read_sector(qts, sector);
++        memset(expected, n + 1, sizeof(expected));
++        expected[n] = 0;
++        g_assert_cmpmem(sector, 512, expected, 512);
++    }
++    wait_token(qts);
++    for (i = 0; i < 100; i++) {
++        transfer(qts, 0xff);
++    }
++    g_assert_cmphex(command(qts, 12, 0), ==, 0);
++    g_assert_cmphex(command(qts, 17, 9 * 512), ==, 0);
++    read_sector(qts, sector);
++    memset(expected, 10, sizeof(expected));
++    expected[9] = 0;
++    g_assert_cmpmem(sector, 512, expected, 512);
++
++    /* Write one */
++    g_assert_cmphex(command(qts, 24, 12 * 512), ==, 0);
++    transfer(qts, 0xff);
++    transfer(qts, 0xfe);
++    for (i = 0; i < 512; i++) {
++        transfer(qts, i);
++    }
++    transfer(qts, 0);
++    transfer(qts, 0);
++    g_assert_cmphex(transfer(qts, 0xff) & 0x1f, ==, 5);
++    g_assert_cmphex(command(qts, 13, 0), ==, 0);
++    qtest_quit(qts);
++
++    g_assert_cmpint(pread(fd, sector, 512, 12 * 512), ==, 512);
++    for (i = 0; i < 512; i++) {
++        g_assert_cmphex(sector[i], ==, i & 0xff);
++    }
++    close(fd);
++    unlink(path);
++}
++
++/* A state machine waits while nobody reads what it receives */
++static void test_pio_full(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    start_card(qts);
++    for (i = 0; i < 9; i++) {
++        qtest_writeb(qts, PIO0 + 0x10, i);
++    }
++    /* Four received, one in the shift register, and four to send */
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x0c), ==, 0x44);
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x04) & 0x01010101, ==, 0x00010001);
++    qtest_writel(qts, PIO0 + 0x08, 0x0f0f0f0f);
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x08), ==, 0);
++    for (i = 0; i < 9; i++) {
++        qtest_readl(qts, PIO0 + 0x20);
++    }
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x0c), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, PIO0 + 0x08), ==, 1 << 24);
++    qtest_quit(qts);
++}
++
+ static void set_machine(QTestState *qts, const char *name, const char *value)
+ {
+     qtest_qmp_assert_success(qts, "{ 'execute': 'human-monitor-command',"
+@@ -239,7 +501,11 @@ int main(int argc, char **argv)
+     qtest_add_func("/gametiger-v3/dma-overlap", test_overlap);
+     qtest_add_func("/gametiger-v3/dma-list", test_list);
+     qtest_add_func("/gametiger-v3/dma-abort", test_abort);
++    qtest_add_func("/gametiger-v3/dma-late", test_late);
++    qtest_add_func("/gametiger-v3/dma-ring", test_ring);
+     qtest_add_func("/gametiger-v3/spi", test_spi);
++    qtest_add_func("/gametiger-v3/pio-full", test_pio_full);
++    qtest_add_func("/gametiger-v3/card", test_card);
+     qtest_add_func("/gametiger-v3/power", test_power);
+     qtest_add_func("/gametiger-v3/buttons", test_buttons);
+     return g_test_run();

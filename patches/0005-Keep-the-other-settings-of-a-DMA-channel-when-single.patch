@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: codetiger <nharishankar@gmail.com>
+Date: Tue, 29 Dec 2026 08:07:33 +0530
+Subject: [PATCH] Keep the other settings of a DMA channel when single bits are
+ set, so that the display gets every picture
+
+---
+ hw/dma/rp2040_dma.c             | 13 +++++++++++++
+ tests/qtest/gametiger-v3-test.c | 17 +++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/hw/dma/rp2040_dma.c b/hw/dma/rp2040_dma.c
+index 40600d2..7b9450a 100644
+--- a/hw/dma/rp2040_dma.c
++++ b/hw/dma/rp2040_dma.c
+@@ -1316,6 +1316,12 @@ static uint64_t rp2040_dma_read(void *opaque, hwaddr addr, unsigned size)
+     return value;
+ }
+ 
++static bool rp2040_dma_is_ctrl(hwaddr offset)
++{
++    return offset == DMA_CH_CTRL_TRIG || offset == DMA_CH_AL1_CTRL ||
++           offset == DMA_CH_AL2_CTRL || offset == DMA_CH_AL3_CTRL;
++}
++
+ static void rp2040_dma_write_reg(RP2040DmaState *s, hwaddr addr,
+                                  uint64_t value64, unsigned size)
+ {
+@@ -1326,6 +1332,13 @@ static void rp2040_dma_write_reg(RP2040DmaState *s, hwaddr addr,
+     int i;
+ 
+     if (offset < RP2040_DMA_NUM_CHANNELS * DMA_CH_SIZE) {
++        /* Writing the old error bits again would clear them */
++        old = rp2040_dma_read_channel(s, offset / DMA_CH_SIZE,
++                                      offset % DMA_CH_SIZE);
++        if (rp2040_dma_is_ctrl(offset % DMA_CH_SIZE)) {
++            old &= ~DMA_CTRL_ERROR_MASK;
++        }
++        value = rp2040_atomic_update(old, value, alias);
+         rp2040_dma_write_channel(s, offset / DMA_CH_SIZE,
+                                  offset % DMA_CH_SIZE, value);
+     } else {
+diff --git a/tests/qtest/gametiger-v3-test.c b/tests/qtest/gametiger-v3-test.c
+index a549c24..7de5116 100644
+--- a/tests/qtest/gametiger-v3-test.c
++++ b/tests/qtest/gametiger-v3-test.c
+@@ -548,6 +548,22 @@ static void test_interpolator(void)
+     qtest_quit(qts);
+ }
+ 
++/* Setting and clearing single bits of a channel keeps its other settings */
++static void test_dma_bits(void)
++{
++    QTestState *qts = start();
++    const uint32_t ctrl = DMA + 0x10; /* AL1_CTRL, which starts nothing */
++
++    qtest_writel(qts, ctrl, 0x001f8019);
++    qtest_writel(qts, ctrl + ALIAS_SET, 1 << 23);
++    g_assert_cmphex(qtest_readl(qts, ctrl), ==, 0x009f8019);
++    qtest_writel(qts, ctrl + 0x3000, 1 << 4);
++    g_assert_cmphex(qtest_readl(qts, ctrl), ==, 0x009f8009);
++    qtest_writel(qts, ctrl + 0x1000, 1);
++    g_assert_cmphex(qtest_readl(qts, ctrl), ==, 0x009f8008);
++    qtest_quit(qts);
++}
++
+ static void set_machine(QTestState *qts, const char *name, const char *value)
+ {
+     qtest_qmp_assert_success(qts, "{ 'execute': 'human-monitor-command',"
+@@ -626,6 +642,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/gametiger-v3/picture", test_picture);
+     qtest_add_func("/gametiger-v3/pwm", test_pwm);
+     qtest_add_func("/gametiger-v3/interpolator", test_interpolator);
++    qtest_add_func("/gametiger-v3/dma-bits", test_dma_bits);
+     qtest_add_func("/gametiger-v3/power", test_power);
+     qtest_add_func("/gametiger-v3/buttons", test_buttons);
+     return g_test_run();

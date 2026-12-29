@@ -1,0 +1,2486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: codetiger <nharishankar@gmail.com>
+Date: Tue, 29 Dec 2026 06:44:44 +0530
+Subject: [PATCH] Add a machine for the GameTiger V3 console with its display,
+ buttons and battery
+
+---
+ accel/tcg/cputlb.c              |  16 +-
+ hw/adc/meson.build              |   1 +
+ hw/adc/rp2040_adc.c             | 154 +++++++++++++
+ hw/arm/Kconfig                  |   8 +
+ hw/arm/gametiger_v3.c           | 293 +++++++++++++++++++++++++
+ hw/arm/meson.build              |   1 +
+ hw/arm/rp2040.c                 |  52 ++++-
+ hw/display/Kconfig              |   4 +
+ hw/display/meson.build          |   1 +
+ hw/display/st7789.c             | 376 ++++++++++++++++++++++++++++++++
+ hw/dma/rp2040_dma.c             | 297 +++++++++++++++++++++++--
+ hw/misc/rp2040_sio.c            |  72 +++++-
+ hw/ssi/meson.build              |   1 +
+ hw/ssi/rp2040_spi.c             | 294 +++++++++++++++++++++++++
+ include/hw/adc/rp2040_adc.h     |  33 +++
+ include/hw/arm/rp2040.h         |   4 +
+ include/hw/dma/rp2040_dma.h     |  19 ++
+ include/hw/misc/rp2040_sio.h    |   4 +
+ include/hw/ssi/rp2040_spi.h     |  51 +++++
+ tests/qtest/gametiger-v3-test.c | 246 +++++++++++++++++++++
+ tests/qtest/meson.build         |   1 +
+ 21 files changed, 1903 insertions(+), 25 deletions(-)
+ create mode 100644 hw/adc/rp2040_adc.c
+ create mode 100644 hw/arm/gametiger_v3.c
+ create mode 100644 hw/display/st7789.c
+ create mode 100644 hw/ssi/rp2040_spi.c
+ create mode 100644 include/hw/adc/rp2040_adc.h
+ create mode 100644 include/hw/ssi/rp2040_spi.h
+ create mode 100644 tests/qtest/gametiger-v3-test.c
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 7f7c208..0bab441 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "exec/icount.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/target-info.h"
+ #include "accel/tcg/cpu-loop.h"
+@@ -1280,7 +1281,12 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
+     section = full->section;
+     mr_offset = full->xlat_offset + addr;
+     cpu->mem_io_pc = retaddr;
+-    if (!cpu->neg.can_do_io) {
++    /*
++     * Devices with lockless I/O do not depend on the state of the vCPU, so
++     * they need no exact instruction count, unless icount provides the time.
++     */
++    if (!cpu->neg.can_do_io &&
++        (icount_enabled() || !section->mr->lockless_io)) {
+         cpu_io_recompile(cpu, retaddr);
+     }
+ 
+@@ -1981,6 +1987,10 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
++                               type, ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+@@ -2495,6 +2505,10 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
++                               ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
+diff --git a/hw/adc/meson.build b/hw/adc/meson.build
+index 7f7acc1..f3ddfc8 100644
+--- a/hw/adc/meson.build
++++ b/hw/adc/meson.build
+@@ -2,3 +2,4 @@ system_ss.add(when: 'CONFIG_STM32F2XX_ADC', if_true: files('stm32f2xx_adc.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_adc.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_adc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq-xadc.c'))
++system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_adc.c'))
+diff --git a/hw/adc/rp2040_adc.c b/hw/adc/rp2040_adc.c
+new file mode 100644
+index 0000000..767920a
+--- /dev/null
++++ b/hw/adc/rp2040_adc.c
+@@ -0,0 +1,154 @@
++/*
++ * RP2040 ADC emulation
++ *
++ * Single conversions, which finish at once. The FIFO, its interrupt and the
++ * free-running mode are not implemented.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/adc/rp2040_adc.h"
++#include "hw/misc/rp2040.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define ADC_CS            0x00
++#define ADC_RESULT        0x04
++#define ADC_FCS           0x08
++#define ADC_DIV           0x10
++
++#define ADC_CS_EN         BIT(0)
++#define ADC_CS_START_ONCE BIT(2)
++#define ADC_CS_START_MANY BIT(3)
++#define ADC_CS_READY      BIT(8)
++#define ADC_CS_RW_MASK    0x001f700b
++
++#define ADC_FCS_EMPTY     BIT(8)
++
++/* About 27 degrees Celsius: 0.706 V of 3.3 V */
++#define ADC_TEMPERATURE   876
++
++void rp2040_adc_set_input(RP2040AdcState *s, unsigned input, uint16_t value)
++{
++    g_assert(input < RP2040_ADC_NUM_INPUTS);
++    s->input[input] = MIN(value, 4095);
++}
++
++static uint64_t rp2040_adc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RP2040AdcState *s = opaque;
++    hwaddr offset = addr & 0xfff;
++
++    switch (offset) {
++    case ADC_CS:
++        return s->cs | (s->cs & ADC_CS_EN ? ADC_CS_READY : 0);
++    case ADC_RESULT:
++        return s->result;
++    case ADC_FCS:
++        return ADC_FCS_EMPTY;
++    case ADC_DIV:
++        return s->div;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented offset 0x%"
++                      HWADDR_PRIx "\n", __func__, offset);
++        return 0;
++    }
++}
++
++static void rp2040_adc_write(void *opaque, hwaddr addr, uint64_t value,
++                             unsigned size)
++{
++    RP2040AdcState *s = opaque;
++    hwaddr alias = addr & RP2040_ATOMIC_ALIAS_MASK;
++    hwaddr offset = addr & 0xfff;
++    uint32_t cs;
++    unsigned input;
++
++    switch (offset) {
++    case ADC_CS:
++        cs = rp2040_atomic_update(s->cs, value, alias);
++        s->cs = cs & ADC_CS_RW_MASK;
++        if (cs & ADC_CS_START_MANY) {
++            qemu_log_mask(LOG_UNIMP, "%s: free-running mode is not "
++                          "implemented\n", __func__);
++        }
++        if ((cs & ADC_CS_EN) && (cs & ADC_CS_START_ONCE)) {
++            input = extract32(cs, 12, 3);
++            s->result = input < RP2040_ADC_NUM_INPUTS ? s->input[input] : 0;
++        }
++        break;
++    case ADC_DIV:
++        s->div = rp2040_atomic_update(s->div, value, alias) & 0xffffff;
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented offset 0x%"
++                      HWADDR_PRIx "\n", __func__, offset);
++        break;
++    }
++}
++
++static const MemoryRegionOps rp2040_adc_ops = {
++    .read = rp2040_adc_read,
++    .write = rp2040_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void rp2040_adc_reset(DeviceState *dev)
++{
++    RP2040AdcState *s = RP2040_ADC(dev);
++
++    s->cs = 0;
++    s->div = 0;
++    s->result = 0;
++}
++
++static void rp2040_adc_init(Object *obj)
++{
++    RP2040AdcState *s = RP2040_ADC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &rp2040_adc_ops, s,
++                          TYPE_RP2040_ADC, RP2040_ADC_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    s->input[4] = ADC_TEMPERATURE;
++}
++
++static const VMStateDescription rp2040_adc_vmstate = {
++    .name = TYPE_RP2040_ADC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cs, RP2040AdcState),
++        VMSTATE_UINT32(div, RP2040AdcState),
++        VMSTATE_UINT16(result, RP2040AdcState),
++        VMSTATE_UINT16_ARRAY(input, RP2040AdcState, RP2040_ADC_NUM_INPUTS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void rp2040_adc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, rp2040_adc_reset);
++    dc->vmsd = &rp2040_adc_vmstate;
++}
++
++static const TypeInfo rp2040_adc_info = {
++    .name          = TYPE_RP2040_ADC,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(RP2040AdcState),
++    .instance_init = rp2040_adc_init,
++    .class_init    = rp2040_adc_class_init,
++};
++
++static void rp2040_adc_register_types(void)
++{
++    type_register_static(&rp2040_adc_info);
++}
++type_init(rp2040_adc_register_types)
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 2effd82..d4b88e0 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -358,10 +358,18 @@ config RASPI_PICO
+     depends on TCG && ARM
+     select RP2040
+ 
++config GAMETIGER
++    bool
++    default y
++    depends on TCG && ARM
++    select RP2040
++    select ST7789
++
+ config RP2040
+     bool
+     select ARM_V7M
+     select PL011
++    select SSI
+     select UNIMP
+ 
+ config STM32F100_SOC
+diff --git a/hw/arm/gametiger_v3.c b/hw/arm/gametiger_v3.c
+new file mode 100644
+index 0000000..9b3be39
+--- /dev/null
++++ b/hw/arm/gametiger_v3.c
+@@ -0,0 +1,293 @@
++/*
++ * GameTiger V3 handheld console
++ *
++ * An RP2040 with 8 MB of flash, a 320x240 ST7789 display on SPI0, eight
++ * buttons, a speaker, a microSD slot and a battery.
++ * See https://github.com/codetiger/GameTiger
++ *
++ * Not implemented yet: the microSD card, which is connected to PIO0, the
++ * stretched picture of Game Boy games through PIO1, and sound.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/rp2040.h"
++#include "hw/core/boards.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "qom/object.h"
++#include "system/address-spaces.h"
++#include "system/system.h"
++#include "ui/input.h"
++
++#define FLASH_SIZE            (8 * MiB)
++
++#define PIN_LCD_DC            0
++#define PIN_LCD_CS            1
++#define PIN_LCD_RESET         4
++#define PIN_USB_POWER         16
++#define ADC_INPUT_BATTERY     0
++
++/* Two equal resistors halve the voltage for the ADC, which measures 3.3 V */
++#define BATTERY_DEFAULT_MV    3930
++#define BATTERY_MAX_MV        6600
++
++#define TYPE_GAMETIGER_KEYS "gametiger-keys"
++OBJECT_DECLARE_SIMPLE_TYPE(GameTigerKeysState, GAMETIGER_KEYS)
++
++#define TYPE_GAMETIGER_V3_MACHINE MACHINE_TYPE_NAME("gametiger-v3")
++OBJECT_DECLARE_SIMPLE_TYPE(GameTigerV3MachineState, GAMETIGER_V3_MACHINE)
++
++/* The same keys as in the simulator for Python games */
++static const struct {
++    uint8_t pin;
++    QKeyCode keys[2];
++} buttons[] = {
++    { 17, { Q_KEY_CODE_UP, Q_KEY_CODE_W } },
++    { 20, { Q_KEY_CODE_DOWN, Q_KEY_CODE_S } },
++    { 19, { Q_KEY_CODE_LEFT, Q_KEY_CODE_A } },
++    { 18, { Q_KEY_CODE_RIGHT, Q_KEY_CODE_D } },
++    { 6, { Q_KEY_CODE_X, Q_KEY_CODE_SPC } },            /* A */
++    { 7, { Q_KEY_CODE_Z, Q_KEY_CODE_C } },              /* B */
++    { 8, { Q_KEY_CODE_RET, Q_KEY_CODE_P } },            /* Start */
++    { 9, { Q_KEY_CODE_BACKSPACE, Q_KEY_CODE_ESC } },    /* Select */
++};
++
++struct GameTigerKeysState {
++    DeviceState parent_obj;
++
++    QemuInputHandlerState *handler;
++    qemu_irq pin[ARRAY_SIZE(buttons)];
++    uint8_t held[ARRAY_SIZE(buttons)]; /* A bit for each key */
++};
++
++struct GameTigerV3MachineState {
++    MachineState parent_obj;
++
++    RP2040State soc;
++    GameTigerKeysState keys;
++    char *flash_file;
++    uint32_t battery_mv;
++    bool usb_power;
++    bool ready;
++};
++
++static void gametiger_keys_event(DeviceState *dev, QemuConsole *src,
++                                 QemuInputEvent *evt)
++{
++    GameTigerKeysState *s = GAMETIGER_KEYS(dev);
++    int code = qemu_input_linux_to_qcode(evt->key.key);
++    int i, k;
++
++    for (i = 0; i < ARRAY_SIZE(buttons); i++) {
++        for (k = 0; k < ARRAY_SIZE(buttons[i].keys); k++) {
++            if (buttons[i].keys[k] == code) {
++                s->held[i] = deposit32(s->held[i], k, 1, evt->key.down);
++                /* A pressed button connects its pin to ground */
++                qemu_set_irq(s->pin[i], s->held[i] == 0);
++            }
++        }
++    }
++}
++
++static const QemuInputHandler gametiger_keys_handler = {
++    .name  = "GameTiger buttons",
++    .mask  = INPUT_EVENT_MASK_KEY,
++    .event = gametiger_keys_event,
++};
++
++static void gametiger_keys_realize(DeviceState *dev, Error **errp)
++{
++    GameTigerKeysState *s = GAMETIGER_KEYS(dev);
++
++    qdev_init_gpio_out(dev, s->pin, ARRAY_SIZE(s->pin));
++    s->handler = qemu_input_handler_register(dev, &gametiger_keys_handler);
++}
++
++static void gametiger_keys_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = gametiger_keys_realize;
++    dc->user_creatable = false;
++}
++
++static void gametiger_v3_update_power(GameTigerV3MachineState *s)
++{
++    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->soc.sio), "gpio-in",
++                                        PIN_USB_POWER), s->usb_power);
++    rp2040_adc_set_input(&s->soc.adc, ADC_INPUT_BATTERY,
++                         s->battery_mv * 4096 / 2 / 3300);
++}
++
++static void gametiger_v3_init(MachineState *machine)
++{
++    GameTigerV3MachineState *s = GAMETIGER_V3_MACHINE(machine);
++    DeviceState *sio, *display;
++    int i;
++
++    object_initialize_child(OBJECT(machine), "soc", &s->soc, TYPE_RP2040);
++    qdev_prop_set_chr(DEVICE(&s->soc), "serial0", serial_hd(0));
++    qdev_prop_set_chr(DEVICE(&s->soc), "serial1", serial_hd(1));
++    qdev_prop_set_uint32(DEVICE(&s->soc.sio), "gpio-hi-in", 1u << 1);
++    qdev_prop_set_uint32(DEVICE(&s->soc.xip), "flash-size", FLASH_SIZE);
++    qdev_prop_set_bit(DEVICE(&s->soc.dma), "block-pacing", true);
++    if (s->flash_file) {
++        qdev_prop_set_string(DEVICE(&s->soc.xip), "flash-file",
++                             s->flash_file);
++    }
++    if (machine->firmware) {
++        qdev_prop_set_string(DEVICE(&s->soc), "bootrom-file",
++                             machine->firmware);
++    }
++    object_property_set_link(OBJECT(&s->soc), "memory",
++                             OBJECT(get_system_memory()), &error_fatal);
++    sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
++    sio = DEVICE(&s->soc.sio);
++
++    display = ssi_create_peripheral(s->soc.spi[0].ssi, "st7789");
++    qdev_connect_gpio_out_named(sio, "gpio-out", PIN_LCD_DC,
++                                qdev_get_gpio_in_named(display, "dc", 0));
++    qdev_connect_gpio_out_named(sio, "gpio-out", PIN_LCD_CS,
++                                qdev_get_gpio_in_named(display,
++                                                       SSI_GPIO_CS, 0));
++    qdev_connect_gpio_out_named(sio, "gpio-out", PIN_LCD_RESET,
++                                qdev_get_gpio_in_named(display, "reset", 0));
++
++    object_initialize_child(OBJECT(machine), "keys", &s->keys,
++                            TYPE_GAMETIGER_KEYS);
++    qdev_realize(DEVICE(&s->keys), NULL, &error_fatal);
++    for (i = 0; i < ARRAY_SIZE(buttons); i++) {
++        qemu_irq pin = qdev_get_gpio_in_named(sio, "gpio-in", buttons[i].pin);
++
++        qdev_connect_gpio_out(DEVICE(&s->keys), i, pin);
++        qemu_set_irq(pin, 1);
++    }
++    s->ready = true;
++    gametiger_v3_update_power(s);
++
++    rp2040_xip_load_image(&s->soc.xip, machine->kernel_filename,
++                          &error_fatal);
++    armv7m_load_kernel(s->soc.armv7m[0].cpu, NULL, RP2040_XIP_BASE,
++                       FLASH_SIZE);
++    rp2040_xip_set_writable(&s->soc.xip, false);
++}
++
++static char *gametiger_v3_get_flash_file(Object *obj, Error **errp)
++{
++    return g_strdup(GAMETIGER_V3_MACHINE(obj)->flash_file ?: "");
++}
++
++static void gametiger_v3_set_flash_file(Object *obj, const char *value,
++                                        Error **errp)
++{
++    GameTigerV3MachineState *s = GAMETIGER_V3_MACHINE(obj);
++
++    g_free(s->flash_file);
++    s->flash_file = g_strdup(value);
++}
++
++static bool gametiger_v3_get_usb_power(Object *obj, Error **errp)
++{
++    return GAMETIGER_V3_MACHINE(obj)->usb_power;
++}
++
++static void gametiger_v3_set_usb_power(Object *obj, bool value, Error **errp)
++{
++    GameTigerV3MachineState *s = GAMETIGER_V3_MACHINE(obj);
++
++    s->usb_power = value;
++    if (s->ready) {
++        gametiger_v3_update_power(s);
++    }
++}
++
++static void gametiger_v3_get_battery(Object *obj, Visitor *v, const char *name,
++                                     void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &GAMETIGER_V3_MACHINE(obj)->battery_mv, errp);
++}
++
++static void gametiger_v3_set_battery(Object *obj, Visitor *v, const char *name,
++                                     void *opaque, Error **errp)
++{
++    GameTigerV3MachineState *s = GAMETIGER_V3_MACHINE(obj);
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value > BATTERY_MAX_MV) {
++        error_setg(errp, "battery-mv must be at most %d", BATTERY_MAX_MV);
++        return;
++    }
++    s->battery_mv = value;
++    if (s->ready) {
++        gametiger_v3_update_power(s);
++    }
++}
++
++static void gametiger_v3_initfn(Object *obj)
++{
++    GAMETIGER_V3_MACHINE(obj)->battery_mv = BATTERY_DEFAULT_MV;
++}
++
++static void gametiger_v3_finalize(Object *obj)
++{
++    g_free(GAMETIGER_V3_MACHINE(obj)->flash_file);
++}
++
++static void gametiger_v3_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    mc->desc = "GameTiger V3 handheld console (RP2040)";
++    mc->init = gametiger_v3_init;
++    mc->default_cpus = RP2040_NUM_CORES;
++    mc->min_cpus = RP2040_NUM_CORES;
++    mc->max_cpus = RP2040_NUM_CORES;
++    mc->default_ram_size = 0;
++    mc->no_parallel = 1;
++    mc->no_floppy = 1;
++    mc->no_cdrom = 1;
++
++    object_class_property_add_str(oc, "flash-file",
++                                  gametiger_v3_get_flash_file,
++                                  gametiger_v3_set_flash_file);
++    object_class_property_set_description(oc, "flash-file",
++        "Raw image of the 8 MB flash. Changes are written back to it.");
++    object_class_property_add_bool(oc, "usb-power",
++                                   gametiger_v3_get_usb_power,
++                                   gametiger_v3_set_usb_power);
++    object_class_property_set_description(oc, "usb-power",
++        "Whether USB supplies the console. Can be changed while it runs.");
++    object_class_property_add(oc, "battery-mv", "uint32",
++                              gametiger_v3_get_battery,
++                              gametiger_v3_set_battery, NULL, NULL);
++    object_class_property_set_description(oc, "battery-mv",
++        "Voltage of the battery. Can be changed while the console runs.");
++}
++
++static const TypeInfo gametiger_v3_types[] = {
++    {
++        .name = TYPE_GAMETIGER_KEYS,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(GameTigerKeysState),
++        .class_init = gametiger_keys_class_init,
++    }, {
++        .name = TYPE_GAMETIGER_V3_MACHINE,
++        .parent = TYPE_MACHINE,
++        .instance_size = sizeof(GameTigerV3MachineState),
++        .instance_init = gametiger_v3_initfn,
++        .instance_finalize = gametiger_v3_finalize,
++        .class_init = gametiger_v3_class_init,
++    },
++};
++
++DEFINE_TYPES(gametiger_v3_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index a61a458..c5112ab 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -33,6 +33,7 @@ arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(
+ ))
+ arm_common_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040.c'))
+ arm_common_ss.add(when: 'CONFIG_RASPI_PICO', if_true: files('raspi_pico.c'))
++arm_common_ss.add(when: 'CONFIG_GAMETIGER', if_true: files('gametiger_v3.c'))
+ arm_common_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
+diff --git a/hw/arm/rp2040.c b/hw/arm/rp2040.c
+index d3eb90f..292bff0 100644
+--- a/hw/arm/rp2040.c
++++ b/hw/arm/rp2040.c
+@@ -28,6 +28,8 @@
+ #include <math.h>
+ 
+ #define RP2040_UART0_BASE 0x40034000
++#define RP2040_SPI0_IRQ   18
++#define RP2040_SPI1_IRQ   19
+ #define RP2040_UART0_IRQ  20
+ #define RP2040_UART1_BASE 0x40038000
+ #define RP2040_UART1_IRQ  21
+@@ -215,10 +217,10 @@ static const uint8_t rp2040_bootrom[] = {
+     0x28, 0x47,             /* bx r5 */
+     0xfe, 0xe7,             /* hang */
+     0x09, 0x4c,             /* ldr r4, [pc, #36] ; SIO_BASE */
++    0x20, 0xbf,             /* wfe ; the SDK sends an event after a push */
+     0x20, 0x6d,             /* ldr r0, [r4, #0x50] */
+-    0x01, 0x21,             /* movs r1, #1 */
+-    0x08, 0x42,             /* tst r0, r1 */
+-    0xfb, 0xd0,             /* beq fifo_pop */
++    0xc0, 0x07,             /* lsls r0, r0, #31 ; FIFO_ST.VLD */
++    0xfb, 0xd0,             /* beq wfe */
+     0xa0, 0x6d,             /* ldr r0, [r4, #0x58] */
+     0x70, 0x47,             /* bx lr */
+     0x06, 0x4c,             /* ldr r4, [pc, #24] ; SIO_BASE */
+@@ -246,11 +248,8 @@ static const struct {
+     hwaddr base;
+     hwaddr size;
+ } rp2040_unimplemented[] = {
+-    { "rp2040.spi0",     0x4003c000, 0x4000 },
+-    { "rp2040.spi1",     0x40040000, 0x4000 },
+     { "rp2040.i2c0",     0x40044000, 0x4000 },
+     { "rp2040.i2c1",     0x40048000, 0x4000 },
+-    { "rp2040.adc",      0x4004c000, 0x4000 },
+     { "rp2040.pwm",      0x40050000, 0x4000 },
+     { "rp2040.rtc",      0x4005c000, 0x4000 },
+     { "rp2040.pio0",     0x50200000, 0x10000 },
+@@ -1620,6 +1619,16 @@ static void rp2040_set_uart_pin(void *opaque, int pin, int level)
+     rp2040_update_uart_pins(s);
+ }
+ 
++static void rp2040_spi0_rate(void *opaque, uint64_t frame_ps)
++{
++    rp2040_dma_set_dreq_period(opaque, RP2040_DREQ_SPI0_TX, frame_ps);
++}
++
++static void rp2040_spi1_rate(void *opaque, uint64_t frame_ps)
++{
++    rp2040_dma_set_dreq_period(opaque, RP2040_DREQ_SPI1_TX, frame_ps);
++}
++
+ static void rp2040_soc_init(Object *obj)
+ {
+     RP2040State *s = RP2040(obj);
+@@ -1650,6 +1659,13 @@ static void rp2040_soc_init(Object *obj)
+                                   "chardev");
+     }
+ 
++    for (i = 0; i < ARRAY_SIZE(s->spi); i++) {
++        g_autofree char *name = g_strdup_printf("spi%d", i);
++
++        object_initialize_child(obj, name, &s->spi[i], TYPE_RP2040_SPI);
++    }
++    object_initialize_child(obj, "adc", &s->adc, TYPE_RP2040_ADC);
++
+     object_initialize_child(obj, "xip", &s->xip, TYPE_RP2040_XIP);
+     object_initialize_child(obj, "busctrl", &s->busctrl,
+                             TYPE_RP2040_BUSCTRL);
+@@ -1846,6 +1862,8 @@ static void rp2040_soc_realize(DeviceState *dev, Error **errp)
+         error_propagate(errp, err);
+         return;
+     }
++    qdev_connect_clock_in(DEVICE(&s->dma), "clk-sys",
++                          qdev_get_clock_out(DEVICE(&s->clocks), "clk-sys"));
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->dma), errp)) {
+         return;
+     }
+@@ -2062,6 +2080,28 @@ static void rp2040_soc_realize(DeviceState *dev, Error **errp)
+                                    i ? RP2040_DREQ_UART1_RX :
+                                        RP2040_DREQ_UART0_RX));
+     }
++
++    for (i = 0; i < ARRAY_SIZE(s->spi); i++) {
++        qdev_connect_clock_in(DEVICE(&s->spi[i]), "clk",
++                              qdev_get_clock_out(DEVICE(&s->clocks),
++                                                 "clk-peri"));
++        if (!sysbus_realize(SYS_BUS_DEVICE(&s->spi[i]), errp)) {
++            return;
++        }
++        sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi[i]), 0,
++                        i ? RP2040_SPI1_BASE : RP2040_SPI0_BASE);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi[i]), 0,
++                           s->irq[i ? RP2040_SPI1_IRQ : RP2040_SPI0_IRQ]);
++        rp2040_spi_set_rate_callback(&s->spi[i],
++                                     i ? rp2040_spi1_rate : rp2040_spi0_rate,
++                                     &s->dma);
++    }
++
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->adc), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, RP2040_ADC_BASE);
++
+     rp2040_update_nmi(s);
+     rp2040_update_uart_pins(s);
+ }
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index 060274b..f4c92cf 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -34,6 +34,10 @@ config SII9022
+     depends on I2C
+     select DDC
+ 
++config ST7789
++    bool
++    depends on SSI
++
+ config SSD0303
+     bool
+     depends on I2C
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index d8b4e12..ff467d5 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -15,6 +15,7 @@ system_ss.add(when: 'CONFIG_PL110', if_true: files('pl110.c'))
+ system_ss.add(when: 'CONFIG_IMX6UL_LCDIF', if_true: files('imx6ul_lcdif.c'))
+ system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
+ system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
++system_ss.add(when: 'CONFIG_ST7789', if_true: files('st7789.c'))
+ system_ss.add(when: 'CONFIG_SSD0323', if_true: files('ssd0323.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xenfb.c'))
+ 
+diff --git a/hw/display/st7789.c b/hw/display/st7789.c
+new file mode 100644
+index 0000000..a7a4cf7
+--- /dev/null
++++ b/hw/display/st7789.c
+@@ -0,0 +1,376 @@
++/*
++ * Sitronix ST7789 display controller with a 240x320 panel, 4-wire SPI
++ *
++ * The panel is mounted sideways, so that it shows 320x240 pixels when MADCTL
++ * exchanges rows and columns. Its two mountings, turned by 180 degrees, are
++ * told apart with the "madctl" property: the value of MY, MX and MV at which
++ * the picture is upright.
++ *
++ * GPIO inputs: "dc" (low for commands), "reset" (active low), and the usual
++ * chip select of an SSI peripheral.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/ssi/ssi.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "ui/console.h"
++
++#define TYPE_ST7789 "st7789"
++OBJECT_DECLARE_SIMPLE_TYPE(ST7789State, ST7789)
++
++#define ST7789_WIDTH  320
++#define ST7789_HEIGHT 240
++
++#define CMD_SWRESET   0x01
++#define CMD_SLPIN     0x10
++#define CMD_SLPOUT    0x11
++#define CMD_INVOFF    0x20
++#define CMD_INVON     0x21
++#define CMD_DISPOFF   0x28
++#define CMD_DISPON    0x29
++#define CMD_CASET     0x2a
++#define CMD_RASET     0x2b
++#define CMD_RAMWR     0x2c
++#define CMD_MADCTL    0x36
++#define CMD_COLMOD    0x3a
++#define CMD_RAMWRC    0x3c
++
++#define MADCTL_MY     BIT(7)
++#define MADCTL_MX     BIT(6)
++#define MADCTL_MV     BIT(5)
++#define MADCTL_BGR    BIT(3)
++
++struct ST7789State {
++    SSIPeripheral parent_obj;
++
++    QemuConsole *con;
++    uint8_t mounting;
++
++    /* In the order of the panel as mounted. Holds RGB565. */
++    uint16_t pixels[ST7789_HEIGHT * ST7789_WIDTH];
++    bool dirty;
++
++    bool dc;
++    bool reset;
++    bool sleeping;
++    bool on;
++    bool inverted;
++    uint8_t madctl;
++    uint8_t colmod;
++    uint8_t command;
++    uint8_t args[4];
++    uint32_t arg_count;
++    uint16_t column_start, column_end;
++    uint16_t row_start, row_end;
++    uint32_t column, row;
++    bool has_high_byte;
++    uint8_t high_byte;
++};
++
++static void st7789_registers_reset(ST7789State *s)
++{
++    s->sleeping = true;
++    s->on = false;
++    s->inverted = false;
++    s->madctl = 0;
++    s->colmod = 0x66;
++    s->command = 0;
++    s->arg_count = 0;
++    s->column_start = 0;
++    s->column_end = ST7789_HEIGHT - 1;
++    s->row_start = 0;
++    s->row_end = ST7789_WIDTH - 1;
++    s->column = 0;
++    s->row = 0;
++    s->has_high_byte = false;
++    s->dirty = true;
++}
++
++static void st7789_pixel(ST7789State *s, uint16_t color)
++{
++    uint32_t x = s->column, y = s->row;
++    uint8_t turned = s->madctl ^ s->mounting;
++
++    if (s->madctl & MADCTL_BGR) {
++        color = color << 11 | (color & 0x07e0) | color >> 11;
++    }
++    if (turned & MADCTL_MV) {
++        uint32_t swap = x;
++
++        x = y;
++        y = swap;
++    }
++    /* With MV, MY mirrors the columns and MX the rows */
++    if (turned & (s->mounting & MADCTL_MV ? MADCTL_MY : MADCTL_MX)) {
++        x = ST7789_WIDTH - 1 - x;
++    }
++    if (turned & (s->mounting & MADCTL_MV ? MADCTL_MX : MADCTL_MY)) {
++        y = ST7789_HEIGHT - 1 - y;
++    }
++    if (x < ST7789_WIDTH && y < ST7789_HEIGHT) {
++        s->pixels[y * ST7789_WIDTH + x] = color;
++        s->dirty = true;
++    }
++
++    if (s->column++ >= s->column_end) {
++        s->column = s->column_start;
++        if (s->row++ >= s->row_end) {
++            s->row = s->row_start;
++        }
++    }
++}
++
++static void st7789_command(ST7789State *s, uint8_t command)
++{
++    s->command = command;
++    s->arg_count = 0;
++    s->has_high_byte = false;
++
++    switch (command) {
++    case CMD_SWRESET:
++        st7789_registers_reset(s);
++        break;
++    case CMD_SLPIN:
++    case CMD_SLPOUT:
++        s->sleeping = command == CMD_SLPIN;
++        s->dirty = true;
++        break;
++    case CMD_INVOFF:
++    case CMD_INVON:
++        s->inverted = command == CMD_INVON;
++        s->dirty = true;
++        break;
++    case CMD_DISPOFF:
++    case CMD_DISPON:
++        s->on = command == CMD_DISPON;
++        s->dirty = true;
++        break;
++    case CMD_RAMWR:
++        s->column = s->column_start;
++        s->row = s->row_start;
++        break;
++    default:
++        /* The rest sets voltages and timing, which have no visible effect */
++        break;
++    }
++}
++
++static void st7789_data(ST7789State *s, uint8_t value)
++{
++    switch (s->command) {
++    case CMD_RAMWR:
++    case CMD_RAMWRC:
++        if ((s->colmod & 7) != 5) {
++            qemu_log_mask(LOG_UNIMP, "st7789: only 16 bits per pixel are "
++                          "implemented\n");
++        } else if (s->has_high_byte) {
++            s->has_high_byte = false;
++            st7789_pixel(s, s->high_byte << 8 | value);
++        } else {
++            s->has_high_byte = true;
++            s->high_byte = value;
++        }
++        break;
++    case CMD_CASET:
++    case CMD_RASET:
++        if (s->arg_count == ARRAY_SIZE(s->args)) {
++            break;
++        }
++        s->args[s->arg_count++] = value;
++        if (s->arg_count == ARRAY_SIZE(s->args)) {
++            uint16_t start = s->args[0] << 8 | s->args[1];
++            uint16_t end = s->args[2] << 8 | s->args[3];
++
++            if (s->command == CMD_CASET) {
++                s->column_start = start;
++                s->column_end = end;
++            } else {
++                s->row_start = start;
++                s->row_end = end;
++            }
++        }
++        break;
++    case CMD_MADCTL:
++        s->madctl = value;
++        break;
++    case CMD_COLMOD:
++        s->colmod = value;
++        break;
++    default:
++        break;
++    }
++}
++
++static uint32_t st7789_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    ST7789State *s = ST7789(dev);
++
++    if (s->reset) {
++        return 0;
++    }
++    if (s->dc) {
++        st7789_data(s, value);
++    } else {
++        st7789_command(s, value);
++    }
++    return 0;
++}
++
++static void st7789_set_dc(void *opaque, int n, int level)
++{
++    ST7789State *s = opaque;
++
++    s->dc = level;
++}
++
++static void st7789_set_reset(void *opaque, int n, int level)
++{
++    ST7789State *s = opaque;
++
++    s->reset = !level;
++    if (s->reset) {
++        st7789_registers_reset(s);
++    }
++}
++
++static bool st7789_gfx_update(void *opaque)
++{
++    ST7789State *s = opaque;
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    bool visible = s->on && !s->sleeping;
++    int x, y;
++
++    if (!s->dirty) {
++        return true;
++    }
++    s->dirty = false;
++
++    for (y = 0; y < ST7789_HEIGHT; y++) {
++        const uint16_t *from = &s->pixels[y * ST7789_WIDTH];
++        uint32_t *to = (uint32_t *)((uint8_t *)surface_data(surface) +
++                                    y * surface_stride(surface));
++
++        for (x = 0; x < ST7789_WIDTH; x++) {
++            uint16_t c = s->inverted ? ~from[x] : from[x];
++            uint32_t r = extract32(c, 11, 5), g = extract32(c, 5, 6);
++            uint32_t b = extract32(c, 0, 5);
++
++            to[x] = !visible ? 0 : (r << 3 | r >> 2) << 16 |
++                    (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
++        }
++    }
++    qemu_console_update(s->con, 0, 0, ST7789_WIDTH, ST7789_HEIGHT);
++    return true;
++}
++
++static void st7789_invalidate(void *opaque)
++{
++    ST7789State *s = opaque;
++
++    s->dirty = true;
++}
++
++static const GraphicHwOps st7789_gfx_ops = {
++    .invalidate = st7789_invalidate,
++    .gfx_update = st7789_gfx_update,
++};
++
++static void st7789_reset(DeviceState *dev)
++{
++    ST7789State *s = ST7789(dev);
++
++    memset(s->pixels, 0, sizeof(s->pixels));
++    st7789_registers_reset(s);
++}
++
++static void st7789_realize(SSIPeripheral *dev, Error **errp)
++{
++    ST7789State *s = ST7789(dev);
++
++    qdev_init_gpio_in_named(DEVICE(dev), st7789_set_dc, "dc", 1);
++    qdev_init_gpio_in_named(DEVICE(dev), st7789_set_reset, "reset", 1);
++    s->con = qemu_graphic_console_create(DEVICE(dev), 0, &st7789_gfx_ops, s);
++    qemu_console_resize(s->con, ST7789_WIDTH, ST7789_HEIGHT);
++}
++
++static int st7789_post_load(void *opaque, int version_id)
++{
++    ST7789State *s = opaque;
++
++    if (s->arg_count > ARRAY_SIZE(s->args)) {
++        return -EINVAL;
++    }
++    s->dirty = true;
++    return 0;
++}
++
++static const VMStateDescription st7789_vmstate = {
++    .name = TYPE_ST7789,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = st7789_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_SSI_PERIPHERAL(parent_obj, ST7789State),
++        VMSTATE_UINT16_ARRAY(pixels, ST7789State,
++                             ST7789_HEIGHT * ST7789_WIDTH),
++        VMSTATE_BOOL(dc, ST7789State),
++        VMSTATE_BOOL(reset, ST7789State),
++        VMSTATE_BOOL(sleeping, ST7789State),
++        VMSTATE_BOOL(on, ST7789State),
++        VMSTATE_BOOL(inverted, ST7789State),
++        VMSTATE_UINT8(madctl, ST7789State),
++        VMSTATE_UINT8(colmod, ST7789State),
++        VMSTATE_UINT8(command, ST7789State),
++        VMSTATE_UINT8_ARRAY(args, ST7789State, 4),
++        VMSTATE_UINT32(arg_count, ST7789State),
++        VMSTATE_UINT16(column_start, ST7789State),
++        VMSTATE_UINT16(column_end, ST7789State),
++        VMSTATE_UINT16(row_start, ST7789State),
++        VMSTATE_UINT16(row_end, ST7789State),
++        VMSTATE_UINT32(column, ST7789State),
++        VMSTATE_UINT32(row, ST7789State),
++        VMSTATE_BOOL(has_high_byte, ST7789State),
++        VMSTATE_UINT8(high_byte, ST7789State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property st7789_properties[] = {
++    DEFINE_PROP_UINT8("madctl", ST7789State, mounting, MADCTL_MX | MADCTL_MV),
++};
++
++static void st7789_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    dc->desc = "ST7789 display, 320x240";
++    dc->vmsd = &st7789_vmstate;
++    device_class_set_legacy_reset(dc, st7789_reset);
++    device_class_set_props(dc, st7789_properties);
++    k->realize = st7789_realize;
++    k->transfer = st7789_transfer;
++    k->cs_polarity = SSI_CS_LOW;
++    /* Needs its "dc" and "reset" lines connected by a board */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo st7789_info = {
++    .name          = TYPE_ST7789,
++    .parent        = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(ST7789State),
++    .class_init    = st7789_class_init,
++};
++
++static void st7789_register_types(void)
++{
++    type_register_static(&st7789_info);
++}
++type_init(st7789_register_types)
+diff --git a/hw/dma/rp2040_dma.c b/hw/dma/rp2040_dma.c
+index 9d06fde..76f646d 100644
+--- a/hw/dma/rp2040_dma.c
++++ b/hw/dma/rp2040_dma.c
+@@ -7,6 +7,7 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/dma/rp2040_dma.h"
+ #include "hw/misc/rp2040.h"
+@@ -103,6 +104,12 @@
+ #define DMA_CHANNEL_MASK         ((1u << RP2040_DMA_NUM_CHANNELS) - 1)
+ #define DMA_PACING_SYSCLK_HZ     125000000ULL
+ #define DMA_PACING_SYSCLK_NS     8ULL
++/* Memory that has no side effects when read: flash and SRAM */
++#define DMA_MEMORY_START         0x10000000u
++#define DMA_MEMORY_END           0x20042000u
++#define DMA_XIP_CTRL_START       0x14000000u
++#define DMA_SRAM_START           0x20000000u
++#define DMA_CHUNK_SIZE           4096u
+ 
+ static uint32_t rp2040_dma_ints(RP2040DmaState *s, unsigned irq)
+ {
+@@ -196,7 +203,9 @@ static void rp2040_dma_timer_update(RP2040DmaState *s, unsigned index)
+ {
+     RP2040DmaPacingTimer *pt = &s->pacing_timer[index];
+ 
+-    pt->period_ns = rp2040_dma_timer_period_ns(s->timer[index]);
++    /* Blocks need no events for single transfers */
++    pt->period_ns = s->block_pacing ? 0 :
++                    rp2040_dma_timer_period_ns(s->timer[index]);
+     if (pt->period_ns == 0) {
+         timer_del(pt->timer);
+         return;
+@@ -273,19 +282,32 @@ static void rp2040_dma_sniff_bswap(uint8_t *buf, unsigned width)
+     }
+ }
+ 
++static uint32_t rp2040_dma_crc32_table[256];
++
++static void rp2040_dma_init_crc32_table(void)
++{
++    uint32_t i;
++    int bit;
++
++    for (i = 0; i < ARRAY_SIZE(rp2040_dma_crc32_table); i++) {
++        uint32_t crc = i << 24;
++
++        for (bit = 0; bit < 8; bit++) {
++            crc = (crc & BIT(31)) ? (crc << 1) ^ 0x04c11db7 : crc << 1;
++        }
++        rp2040_dma_crc32_table[i] = crc;
++    }
++}
++
+ static uint32_t rp2040_dma_sniff_crc32(uint32_t crc, const uint8_t *buf,
+                                        unsigned width, bool reverse)
+ {
+     int i;
+-    int bit;
+ 
+     for (i = 0; i < width; i++) {
+         uint8_t byte = reverse ? revbit8(buf[i]) : buf[i];
+ 
+-        crc ^= (uint32_t)byte << 24;
+-        for (bit = 0; bit < 8; bit++) {
+-            crc = (crc & BIT(31)) ? (crc << 1) ^ 0x04c11db7 : crc << 1;
+-        }
++        crc = (crc << 8) ^ rp2040_dma_crc32_table[(crc >> 24) ^ byte];
+     }
+     return crc;
+ }
+@@ -395,8 +417,121 @@ static void rp2040_dma_finish_channel(RP2040DmaState *s, unsigned index)
+     }
+ }
+ 
++static bool rp2040_dma_is_memory(uint32_t addr, uint32_t size)
++{
++    uint32_t end = addr < DMA_XIP_CTRL_START ? DMA_XIP_CTRL_START :
++                                               DMA_MEMORY_END;
++
++    return addr >= DMA_MEMORY_START &&
++           (addr < DMA_XIP_CTRL_START || addr >= DMA_SRAM_START) &&
++           addr < end && size <= end - addr;
++}
++
++/*
++ * Copies or fills memory in large pieces, with the same result as single
++ * transfers. Returns false if the channel needs those.
++ */
++static bool rp2040_dma_run_memory(RP2040DmaState *s, RP2040DmaChannel *ch,
++                                  uint32_t count, unsigned width)
++{
++    QEMU_UNINITIALIZED uint8_t buf[DMA_CHUNK_SIZE];
++    bool fill = !(ch->ctrl & DMA_CTRL_INCR_READ);
++    uint32_t size = count * width;
++    uint32_t i;
++
++    if (count < 16 || size / width != count ||
++        !(ch->ctrl & DMA_CTRL_INCR_WRITE) ||
++        (ch->ctrl & (DMA_CTRL_RING_SIZE_MASK | DMA_CTRL_BSWAP |
++                     DMA_CTRL_SNIFF_EN)) ||
++        ((ch->read_addr | ch->write_addr) & (width - 1)) ||
++        ch->write_addr < DMA_SRAM_START ||
++        !rp2040_dma_is_memory(ch->write_addr, size) ||
++        !rp2040_dma_is_memory(ch->read_addr, fill ? width : size)) {
++        return false;
++    }
++    /* Overlapping areas would repeat data that was just written */
++    if (ch->read_addr < ch->write_addr + size &&
++        ch->write_addr < ch->read_addr + (fill ? width : size)) {
++        return false;
++    }
++
++    if (fill) {
++        address_space_read(&s->dma_as, ch->read_addr, MEMTXATTRS_UNSPECIFIED,
++                           buf, width);
++        for (i = width; i < MIN(size, sizeof(buf)); i++) {
++            buf[i] = buf[i - width];
++        }
++    }
++    while (size > 0) {
++        uint32_t part = MIN(size, sizeof(buf));
++
++        if (!fill) {
++            address_space_read(&s->dma_as, ch->read_addr,
++                               MEMTXATTRS_UNSPECIFIED, buf, part);
++            ch->read_addr += part;
++        }
++        address_space_write(&s->dma_as, ch->write_addr,
++                            MEMTXATTRS_UNSPECIFIED, buf, part);
++        ch->write_addr += part;
++        ch->trans_count -= part / width;
++        size -= part;
++    }
++    return true;
++}
++
++/*
++ * Moves memory to a single address, such as a transmitter or a variable that
++ * only the checksum unit makes useful, and reads it in large pieces. Returns
++ * false if the channel needs single transfers.
++ */
++static bool rp2040_dma_run_stream(RP2040DmaState *s, unsigned index,
++                                  uint32_t count, unsigned width)
++{
++    RP2040DmaChannel *ch = &s->chan[index];
++    QEMU_UNINITIALIZED uint8_t buf[DMA_CHUNK_SIZE];
++    uint32_t size = count * width;
++    bool to_memory = rp2040_dma_is_memory(ch->write_addr, width);
++    uint32_t i;
++
++    if (count < 16 || size / width != count ||
++        !(ch->ctrl & DMA_CTRL_INCR_READ) ||
++        (ch->ctrl & (DMA_CTRL_INCR_WRITE | DMA_CTRL_RING_SIZE_MASK |
++                     DMA_CTRL_BSWAP)) ||
++        ((ch->read_addr | ch->write_addr) & (width - 1)) ||
++        !rp2040_dma_is_memory(ch->read_addr, size) ||
++        (ch->write_addr >= RP2040_DMA_BASE &&
++         ch->write_addr < RP2040_DMA_BASE + RP2040_DMA_SIZE) ||
++        (ch->write_addr >= ch->read_addr &&
++         ch->write_addr < ch->read_addr + size)) {
++        return false;
++    }
++
++    while (size > 0) {
++        uint32_t part = MIN(size, sizeof(buf));
++
++        address_space_read(&s->dma_as, ch->read_addr, MEMTXATTRS_UNSPECIFIED,
++                           buf, part);
++        for (i = 0; i < part; i += width) {
++            rp2040_dma_sniff_update(s, index, &buf[i], width);
++            /* Only the last value stays in memory */
++            if ((!to_memory || i + width == part) &&
++                address_space_write(&s->dma_as, ch->write_addr,
++                                    MEMTXATTRS_UNSPECIFIED, &buf[i],
++                                    width) != MEMTX_OK) {
++                ch->ctrl |= DMA_CTRL_WRITE_ERROR | DMA_CTRL_AHB_ERROR;
++                return true;
++            }
++            ch->read_addr += width;
++            ch->trans_count--;
++        }
++        size -= part;
++    }
++    return true;
++}
++
++/* If finish is false, the caller ends the channel later */
+ static void rp2040_dma_run_beats(RP2040DmaState *s, unsigned index,
+-                                 uint32_t beats)
++                                 uint32_t beats, bool finish)
+ {
+     RP2040DmaChannel *ch = &s->chan[index];
+     uint32_t count;
+@@ -408,6 +543,10 @@ static void rp2040_dma_run_beats(RP2040DmaState *s, unsigned index,
+ 
+     width = rp2040_dma_transfer_size(ch);
+     count = MIN(ch->trans_count, beats);
++    if (rp2040_dma_run_memory(s, ch, count, width) ||
++        rp2040_dma_run_stream(s, index, count, width)) {
++        count = 0;
++    }
+ 
+     while (count--) {
+         uint8_t buf[4] = { 0 };
+@@ -460,17 +599,108 @@ static void rp2040_dma_run_beats(RP2040DmaState *s, unsigned index,
+         ch->write_addr = rp2040_dma_next_addr(ch, ch->write_addr, width, true);
+     }
+ 
+-    if ((ch->ctrl & DMA_CTRL_ERROR_MASK) || ch->trans_count == 0) {
++    if (finish &&
++        ((ch->ctrl & DMA_CTRL_ERROR_MASK) || ch->trans_count == 0)) {
+         rp2040_dma_finish_channel(s, index);
+     }
+ }
+ 
++void rp2040_dma_set_dreq_period(RP2040DmaState *s, unsigned dreq,
++                                uint64_t period_ps)
++{
++    g_assert(dreq < RP2040_DMA_NUM_DREQS);
++    s->dreq_period_ps[dreq] = period_ps;
++}
++
++/* Returns 0 if a DREQ is not suitable for whole blocks */
++static uint64_t rp2040_dma_block_period_ps(RP2040DmaState *s, uint32_t treq)
++{
++    uint64_t hz = clock_get_hz(s->clk_sys);
++    uint32_t timer, x, y;
++
++    if (!rp2040_dma_treq_is_timer(treq)) {
++        return treq < RP2040_DMA_NUM_DREQS ? s->dreq_period_ps[treq] : 0;
++    }
++    if (!s->block_pacing || hz == 0) {
++        return 0;
++    }
++    timer = s->timer[treq - RP2040_DREQ_DMA_TIMER0];
++    x = timer >> 16;
++    y = timer & 0xffff;
++    if (x == 0 || y == 0) {
++        return 0;
++    }
++    return MAX(UINT64_C(1000000000000) * y / x, UINT64_C(1000000000000)) / hz;
++}
++
++/*
++ * Ends all blocks whose time is over, in the order of their ends. A chained
++ * block starts when the one before has ended, and not when the host got around
++ * to noticing it. So delays of the host do not add up over a list of blocks.
++ */
++static void rp2040_dma_service_blocks(RP2040DmaState *s)
++{
++    int64_t now;
++    int next, i;
++
++    if (s->block_servicing) {
++        return;
++    }
++    s->block_servicing = true;
++    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    while (true) {
++        next = -1;
++        for (i = 0; i < RP2040_DMA_NUM_CHANNELS; i++) {
++            if (s->chan[i].block_active &&
++                (next < 0 ||
++                 s->chan[i].block_end_ns < s->chan[next].block_end_ns)) {
++                next = i;
++            }
++        }
++        if (next < 0 || s->chan[next].block_end_ns > now) {
++            break;
++        }
++        s->chan[next].block_active = false;
++        s->block_now_ns = s->chan[next].block_end_ns;
++        rp2040_dma_finish_channel(s, next);
++    }
++    s->block_servicing = false;
++    if (next < 0) {
++        timer_del(s->block_timer);
++    } else {
++        timer_mod(s->block_timer, s->chan[next].block_end_ns);
++    }
++}
++
++static void rp2040_dma_block_cb(void *opaque)
++{
++    rp2040_dma_service_blocks(opaque);
++}
++
++static void rp2040_dma_start_block(RP2040DmaState *s, unsigned index,
++                                   uint64_t period_ps)
++{
++    RP2040DmaChannel *ch = &s->chan[index];
++    int64_t start = s->block_servicing ? s->block_now_ns :
++                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    ch->block_end_ns = start +
++                       MAX(muldiv64(ch->trans_count, period_ps, 1000), 1);
++    rp2040_dma_run_beats(s, index, UINT32_MAX, false);
++    ch->block_active = true;
++    if (!s->block_servicing) {
++        timer_mod_anticipate(s->block_timer, ch->block_end_ns);
++    }
++}
++
+ static void rp2040_dma_start_channel(RP2040DmaState *s, unsigned index)
+ {
+     RP2040DmaChannel *ch = &s->chan[index];
+     uint32_t treq;
++    uint64_t period_ps;
+ 
+-    if (!(ch->ctrl & DMA_CTRL_EN)) {
++    /* A trigger has no effect while the channel is busy */
++    if (!(ch->ctrl & DMA_CTRL_EN) || ch->block_active) {
+         return;
+     }
+ 
+@@ -492,7 +722,9 @@ static void rp2040_dma_start_channel(RP2040DmaState *s, unsigned index)
+ 
+     treq = rp2040_dma_treq(ch);
+     if (treq == RP2040_DREQ_FORCE || rp2040_dma_treq_is_ready_sink(treq)) {
+-        rp2040_dma_run_beats(s, index, UINT32_MAX);
++        rp2040_dma_run_beats(s, index, UINT32_MAX, true);
++    } else if ((period_ps = rp2040_dma_block_period_ps(s, treq)) != 0) {
++        rp2040_dma_start_block(s, index, period_ps);
+     } else if ((rp2040_dma_treq_is_connected_level(treq) ||
+                 treq == RP2040_DREQ_XIP_SSIRX) && s->dreq_level[treq]) {
+         rp2040_dma_dreq_pulse(s, treq);
+@@ -580,7 +812,7 @@ static void rp2040_dma_dreq_bh(void *opaque)
+ 
+                 if ((ch->ctrl & DMA_CTRL_BUSY) && rp2040_dma_treq(ch) == dreq) {
+                     s->engine_active = true;
+-                    rp2040_dma_run_beats(s, i, 1);
++                    rp2040_dma_run_beats(s, i, 1, true);
+                     s->engine_active = false;
+                     rp2040_dma_drain_starts(s);
+                 }
+@@ -623,6 +855,7 @@ static void rp2040_dma_abort_channel(RP2040DmaState *s, unsigned index)
+      */
+     ch->ctrl &= ~DMA_CTRL_BUSY;
+     ch->trans_count = 0;
++    ch->block_active = false;
+     if (treq < RP2040_DMA_NUM_DREQS &&
+         !rp2040_dma_dreq_has_busy_channel(s, treq, index)) {
+         s->pending_dreq[treq] = 0;
+@@ -660,6 +893,21 @@ static uint32_t rp2040_dma_read_channel(RP2040DmaState *s, unsigned index,
+     }
+ }
+ 
++/*
++ * Writing 0 to a trigger register does not start the channel. It ends a list
++ * of control blocks, and raises the interrupt that IRQ_QUIET holds back.
++ */
++static void rp2040_dma_trigger(RP2040DmaState *s, unsigned index,
++                               uint32_t value)
++{
++    if (value != 0) {
++        rp2040_dma_request_start(s, index);
++    } else if (s->chan[index].ctrl & DMA_CTRL_IRQ_QUIET) {
++        s->intr |= BIT(index);
++        rp2040_dma_update_irq(s);
++    }
++}
++
+ static void rp2040_dma_write_ctrl(RP2040DmaState *s, unsigned index,
+                                   uint32_t value, bool trigger)
+ {
+@@ -672,9 +920,10 @@ static void rp2040_dma_write_ctrl(RP2040DmaState *s, unsigned index,
+     } else {
+         errors &= ~DMA_CTRL_AHB_ERROR;
+     }
+-    ch->ctrl = (value & DMA_CTRL_WRITABLE_MASK) | errors;
++    ch->ctrl = (value & DMA_CTRL_WRITABLE_MASK) | errors |
++               (ch->block_active ? DMA_CTRL_BUSY : 0);
+     if (trigger) {
+-        rp2040_dma_request_start(s, index);
++        rp2040_dma_trigger(s, index, value);
+     }
+ }
+ 
+@@ -691,7 +940,7 @@ static void rp2040_dma_write_channel(RP2040DmaState *s, unsigned index,
+         break;
+     case DMA_CH_AL3_READ_ADDR:
+         ch->read_addr = value;
+-        rp2040_dma_request_start(s, index);
++        rp2040_dma_trigger(s, index, value);
+         break;
+     case DMA_CH_WRITE_ADDR:
+     case DMA_CH_AL1_WRITE_ADDR:
+@@ -700,7 +949,7 @@ static void rp2040_dma_write_channel(RP2040DmaState *s, unsigned index,
+         break;
+     case DMA_CH_AL2_WRITE_ADDR:
+         ch->write_addr = value;
+-        rp2040_dma_request_start(s, index);
++        rp2040_dma_trigger(s, index, value);
+         break;
+     case DMA_CH_TRANS_COUNT:
+     case DMA_CH_AL2_TRANS_COUNT:
+@@ -711,7 +960,7 @@ static void rp2040_dma_write_channel(RP2040DmaState *s, unsigned index,
+     case DMA_CH_AL1_TRANS_COUNT:
+         ch->trans_count = value;
+         ch->reload_count = value;
+-        rp2040_dma_request_start(s, index);
++        rp2040_dma_trigger(s, index, value);
+         break;
+     case DMA_CH_CTRL_TRIG:
+         rp2040_dma_write_ctrl(s, index, value, true);
+@@ -732,6 +981,11 @@ static uint64_t rp2040_dma_read(void *opaque, hwaddr addr, unsigned size)
+     hwaddr offset = addr & 0xfff;
+     uint32_t value;
+ 
++    /* Software that polls sees the end of a block before a timer runs */
++    if (timer_pending(s->block_timer) && !s->engine_active) {
++        rp2040_dma_service_blocks(s);
++    }
++
+     if (offset < RP2040_DMA_NUM_CHANNELS * DMA_CH_SIZE) {
+         value = rp2040_dma_read_channel(s, offset / DMA_CH_SIZE,
+                                         offset % DMA_CH_SIZE);
+@@ -904,7 +1158,9 @@ static void rp2040_dma_reset(DeviceState *dev)
+         s->chan[i].reload_count = 0;
+         s->chan[i].ctrl = i << DMA_CTRL_CHAIN_TO_SHIFT;
+         s->chan[i].paced_nyi_logged = false;
++        s->chan[i].block_active = false;
+     }
++    timer_del(s->block_timer);
+     s->intr = 0;
+     s->inte[0] = 0;
+     s->inte[1] = 0;
+@@ -940,6 +1196,9 @@ static void rp2040_dma_init(Object *obj)
+     s->dreq_bh = qemu_bh_new(rp2040_dma_dreq_bh, s);
+     qdev_init_gpio_in_named(DEVICE(obj), rp2040_dma_dreq, "dreq",
+                             RP2040_DMA_NUM_DREQS);
++    s->clk_sys = qdev_init_clock_in(DEVICE(obj), "clk-sys", NULL, NULL, 0);
++    rp2040_dma_init_crc32_table();
++    s->block_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rp2040_dma_block_cb, s);
+     for (i = 0; i < RP2040_DMA_NUM_TIMERS; i++) {
+         s->pacing_timer[i].dma = s;
+         s->pacing_timer[i].index = i;
+@@ -957,6 +1216,7 @@ static void rp2040_dma_finalize(Object *obj)
+     for (i = 0; i < RP2040_DMA_NUM_TIMERS; i++) {
+         timer_free(s->pacing_timer[i].timer);
+     }
++    timer_free(s->block_timer);
+     qemu_bh_delete(s->dreq_bh);
+ }
+ 
+@@ -980,6 +1240,11 @@ static const VMStateDescription rp2040_dma_vmstate = {
+ static const Property rp2040_dma_properties[] = {
+     DEFINE_PROP_LINK("memory", RP2040DmaState, dma_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
++    /*
++     * Move everything that a pacing timer controls at once, and let the
++     * channel finish at the right time. Uses the real system clock.
++     */
++    DEFINE_PROP_BOOL("block-pacing", RP2040DmaState, block_pacing, false),
+ };
+ 
+ static void rp2040_dma_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/misc/rp2040_sio.c b/hw/misc/rp2040_sio.c
+index 5d12e04..12c9111 100644
+--- a/hw/misc/rp2040_sio.c
++++ b/hw/misc/rp2040_sio.c
+@@ -10,6 +10,7 @@
+ #include "migration/vmstate.h"
+ #include "qemu/bitops.h"
+ #include "qemu/log.h"
++#include "qemu/main-loop.h"
+ #include "qemu/module.h"
+ 
+ #define SIO_CPUID               0x000
+@@ -575,6 +576,27 @@ static void rp2040_sio_interp_write(RP2040SioState *s, unsigned core,
+     }
+ }
+ 
++static void rp2040_sio_update_pins(RP2040SioState *s, bool all)
++{
++    uint32_t level = (s->gpio_out | ~s->gpio_oe) & SIO_GPIO_MASK;
++    uint32_t changed = all ? SIO_GPIO_MASK : level ^ s->gpio_pin_level;
++
++    s->gpio_pin_level = level;
++    while (changed) {
++        unsigned pin = ctz32(changed);
++
++        changed &= changed - 1;
++        qemu_set_irq(s->gpio_pin[pin], extract32(level, pin, 1));
++    }
++}
++
++static void rp2040_sio_set_gpio_in(void *opaque, int pin, int level)
++{
++    RP2040SioState *s = opaque;
++
++    s->gpio_in = deposit32(s->gpio_in, pin, 1, level != 0);
++}
++
+ static uint64_t rp2040_sio_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     RP2040SioCoreView *view = opaque;
+@@ -678,27 +700,35 @@ static void rp2040_sio_write(void *opaque, hwaddr addr,
+     switch (reg) {
+     case SIO_GPIO_OUT:
+         s->gpio_out = value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OUT_SET:
+         s->gpio_out |= value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OUT_CLR:
+         s->gpio_out &= ~(value & SIO_GPIO_MASK);
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OUT_XOR:
+         s->gpio_out ^= value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OE:
+         s->gpio_oe = value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OE_SET:
+         s->gpio_oe |= value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OE_CLR:
+         s->gpio_oe &= ~(value & SIO_GPIO_MASK);
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_OE_XOR:
+         s->gpio_oe ^= value & SIO_GPIO_MASK;
++        rp2040_sio_update_pins(s, false);
+         break;
+     case SIO_GPIO_HI_OUT:
+         s->gpio_hi_out = value & SIO_GPIO_HI_MASK;
+@@ -766,9 +796,41 @@ static void rp2040_sio_write(void *opaque, hwaddr addr,
+     }
+ }
+ 
++/*
++ * The divider and the interpolators belong to one core, and have no effect on
++ * anything else. Software uses them for every division, so they work without
++ * the big lock.
++ */
++static bool rp2040_sio_is_private(hwaddr addr)
++{
++    return addr >= SIO_DIV_UDIVIDEND &&
++           addr < SIO_INTERP1_BASE + SIO_INTERP_BLOCK_SIZE;
++}
++
++static uint64_t rp2040_sio_lockless_read(void *opaque, hwaddr addr,
++                                         unsigned size)
++{
++    if (rp2040_sio_is_private(addr) || bql_locked()) {
++        return rp2040_sio_read(opaque, addr, size);
++    }
++    BQL_LOCK_GUARD();
++    return rp2040_sio_read(opaque, addr, size);
++}
++
++static void rp2040_sio_lockless_write(void *opaque, hwaddr addr,
++                                      uint64_t value, unsigned size)
++{
++    if (rp2040_sio_is_private(addr) || bql_locked()) {
++        rp2040_sio_write(opaque, addr, value, size);
++        return;
++    }
++    BQL_LOCK_GUARD();
++    rp2040_sio_write(opaque, addr, value, size);
++}
++
+ static const MemoryRegionOps rp2040_sio_ops = {
+-    .read = rp2040_sio_read,
+-    .write = rp2040_sio_write,
++    .read = rp2040_sio_lockless_read,
++    .write = rp2040_sio_lockless_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
+         .min_access_size = 1,
+@@ -802,6 +864,7 @@ static void rp2040_sio_reset(DeviceState *dev)
+     memset(s->interp_ctrl, 0, sizeof(s->interp_ctrl));
+     s->spinlock_st = 0;
+     rp2040_sio_update_fifo_irq(s);
++    rp2040_sio_update_pins(s, true);
+ }
+ 
+ static void rp2040_sio_init(Object *obj)
+@@ -817,10 +880,15 @@ static void rp2040_sio_init(Object *obj)
+         memory_region_init_io(&s->core_view[i].iomem, obj,
+                               &rp2040_sio_ops, &s->core_view[i], name,
+                               0x1000);
++        memory_region_enable_lockless_io(&s->core_view[i].iomem);
+         sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->core_view[i].iomem);
+     }
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->fifo_irq[0]);
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->fifo_irq[1]);
++    qdev_init_gpio_in_named(DEVICE(obj), rp2040_sio_set_gpio_in, "gpio-in",
++                            RP2040_SIO_NUM_GPIOS);
++    qdev_init_gpio_out_named(DEVICE(obj), s->gpio_pin, "gpio-out",
++                             RP2040_SIO_NUM_GPIOS);
+ }
+ 
+ MemoryRegion *rp2040_sio_core_region(RP2040SioState *s, unsigned core)
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index eaeff03..63ce093 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -14,3 +14,4 @@ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
+ system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_xip.c'))
++system_ss.add(when: 'CONFIG_RP2040', if_true: files('rp2040_spi.c'))
+diff --git a/hw/ssi/rp2040_spi.c b/hw/ssi/rp2040_spi.c
+new file mode 100644
+index 0000000..bfa269b
+--- /dev/null
++++ b/hw/ssi/rp2040_spi.c
+@@ -0,0 +1,294 @@
++/*
++ * RP2040 SPI controller (Arm PL022 with the RP2040 register aliases)
++ *
++ * Differs from the generic pl022 model where RP2040 software depends on it:
++ *  - A full receive FIFO drops data, as in hardware, instead of stalling.
++ *    Transmit-only DMA relies on this.
++ *  - Frames wider than 8 bits go to the peripheral as bytes, high bits first,
++ *    so a peripheral need not know the frame size of the controller.
++ *  - The duration of a frame is reported, for DMA pacing.
++ *
++ * Frames are transferred at the moment they are written.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
++#include "hw/misc/rp2040.h"
++#include "hw/ssi/rp2040_spi.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define SSPCR0    0x00
++#define SSPCR1    0x04
++#define SSPDR     0x08
++#define SSPSR     0x0c
++#define SSPCPSR   0x10
++#define SSPIMSC   0x14
++#define SSPRIS    0x18
++#define SSPMIS    0x1c
++#define SSPICR    0x20
++#define SSPDMACR  0x24
++#define SSPID     0xfe0
++
++#define CR1_LBM   BIT(0)
++#define CR1_SSE   BIT(1)
++#define CR1_MS    BIT(2)
++
++#define SR_TFE    BIT(0)
++#define SR_TNF    BIT(1)
++#define SR_RNE    BIT(2)
++#define SR_RFF    BIT(3)
++
++#define INT_ROR   BIT(0)
++#define INT_RT    BIT(1)
++#define INT_RX    BIT(2)
++#define INT_TX    BIT(3)
++
++static const uint8_t rp2040_spi_id[8] = {
++    0x22, 0x10, 0x34, 0x00, 0x0d, 0xf0, 0x05, 0xb1
++};
++
++static unsigned rp2040_spi_bits(RP2040SpiState *s)
++{
++    return MAX(extract32(s->cr0, 0, 4) + 1, 4);
++}
++
++static uint32_t rp2040_spi_ris(RP2040SpiState *s)
++{
++    /* The transmit FIFO is always empty */
++    return INT_TX | (s->overrun ? INT_ROR : 0) |
++           (s->rx_len >= RP2040_SPI_FIFO_DEPTH / 2 ? INT_RX : 0);
++}
++
++static void rp2040_spi_update_irq(RP2040SpiState *s)
++{
++    qemu_set_irq(s->irq, (rp2040_spi_ris(s) & s->imsc) != 0);
++}
++
++static void rp2040_spi_update_rate(RP2040SpiState *s)
++{
++    uint64_t hz = clock_get_hz(s->clk);
++    uint64_t cycles;
++
++    if (!s->rate_cb || hz == 0) {
++        return;
++    }
++    cycles = (uint64_t)MAX(s->cpsr, 2) * (extract32(s->cr0, 8, 8) + 1) *
++             rp2040_spi_bits(s);
++    s->rate_cb(s->rate_opaque, cycles * UINT64_C(1000000000000) / hz);
++}
++
++static void rp2040_spi_clock_update(void *opaque, ClockEvent event)
++{
++    rp2040_spi_update_rate(opaque);
++}
++
++void rp2040_spi_set_rate_callback(RP2040SpiState *s, RP2040SpiRateCallback cb,
++                                  void *opaque)
++{
++    s->rate_cb = cb;
++    s->rate_opaque = opaque;
++    rp2040_spi_update_rate(s);
++}
++
++static void rp2040_spi_transfer(RP2040SpiState *s, uint32_t value)
++{
++    unsigned bits = rp2040_spi_bits(s);
++    uint32_t mask = MAKE_64BIT_MASK(0, bits);
++    uint32_t rx;
++
++    if (!(s->cr1 & CR1_SSE)) {
++        return;
++    }
++
++    value &= mask;
++    if (s->cr1 & CR1_LBM) {
++        rx = value;
++    } else if (bits > 8) {
++        rx = ssi_transfer(s->ssi, value >> 8) << 8;
++        rx |= ssi_transfer(s->ssi, value & 0xff) & 0xff;
++    } else {
++        rx = ssi_transfer(s->ssi, value);
++    }
++
++    if (s->rx_len == RP2040_SPI_FIFO_DEPTH) {
++        s->overrun = true;
++    } else {
++        s->rx[(s->rx_head + s->rx_len) % RP2040_SPI_FIFO_DEPTH] = rx & mask;
++        s->rx_len++;
++    }
++    rp2040_spi_update_irq(s);
++}
++
++static uint64_t rp2040_spi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RP2040SpiState *s = opaque;
++    hwaddr offset = addr & 0xfff;
++    uint32_t value;
++
++    switch (offset) {
++    case SSPCR0:
++        return s->cr0;
++    case SSPCR1:
++        return s->cr1;
++    case SSPDR:
++        if (s->rx_len == 0) {
++            return 0;
++        }
++        value = s->rx[s->rx_head];
++        s->rx_head = (s->rx_head + 1) % RP2040_SPI_FIFO_DEPTH;
++        s->rx_len--;
++        rp2040_spi_update_irq(s);
++        return value;
++    case SSPSR:
++        return SR_TFE | SR_TNF | (s->rx_len ? SR_RNE : 0) |
++               (s->rx_len == RP2040_SPI_FIFO_DEPTH ? SR_RFF : 0);
++    case SSPCPSR:
++        return s->cpsr;
++    case SSPIMSC:
++        return s->imsc;
++    case SSPRIS:
++        return rp2040_spi_ris(s);
++    case SSPMIS:
++        return rp2040_spi_ris(s) & s->imsc;
++    case SSPDMACR:
++        return s->dmacr;
++    case SSPID ... 0xffc:
++        return rp2040_spi_id[(offset - SSPID) >> 2];
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        return 0;
++    }
++}
++
++static void rp2040_spi_write(void *opaque, hwaddr addr, uint64_t value,
++                             unsigned size)
++{
++    RP2040SpiState *s = opaque;
++    hwaddr alias = addr & RP2040_ATOMIC_ALIAS_MASK;
++    hwaddr offset = addr & 0xfff;
++
++    switch (offset) {
++    case SSPCR0:
++        s->cr0 = rp2040_atomic_update(s->cr0, value, alias) & 0xffff;
++        rp2040_spi_update_rate(s);
++        break;
++    case SSPCR1:
++        s->cr1 = rp2040_atomic_update(s->cr1, value, alias) & 0xf;
++        if (s->cr1 & CR1_MS) {
++            qemu_log_mask(LOG_UNIMP, "%s: slave mode is not implemented\n",
++                          __func__);
++        }
++        break;
++    case SSPDR:
++        rp2040_spi_transfer(s, value);
++        break;
++    case SSPCPSR:
++        s->cpsr = rp2040_atomic_update(s->cpsr, value, alias) & 0xfe;
++        rp2040_spi_update_rate(s);
++        break;
++    case SSPIMSC:
++        s->imsc = rp2040_atomic_update(s->imsc, value, alias) & 0xf;
++        rp2040_spi_update_irq(s);
++        break;
++    case SSPICR:
++        if (value & INT_ROR) {
++            s->overrun = false;
++        }
++        rp2040_spi_update_irq(s);
++        break;
++    case SSPDMACR:
++        s->dmacr = rp2040_atomic_update(s->dmacr, value, alias) & 0x3;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        break;
++    }
++}
++
++static const MemoryRegionOps rp2040_spi_ops = {
++    .read = rp2040_spi_read,
++    .write = rp2040_spi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void rp2040_spi_reset(DeviceState *dev)
++{
++    RP2040SpiState *s = RP2040_SPI(dev);
++
++    s->cr0 = 0;
++    s->cr1 = 0;
++    s->cpsr = 0;
++    s->imsc = 0;
++    s->dmacr = 0;
++    s->overrun = false;
++    s->rx_head = 0;
++    s->rx_len = 0;
++    rp2040_spi_update_irq(s);
++    rp2040_spi_update_rate(s);
++}
++
++static void rp2040_spi_init(Object *obj)
++{
++    RP2040SpiState *s = RP2040_SPI(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &rp2040_spi_ops, s,
++                          TYPE_RP2040_SPI, RP2040_SPI_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    s->clk = qdev_init_clock_in(DEVICE(obj), "clk", rp2040_spi_clock_update,
++                                s, ClockUpdate);
++    s->ssi = ssi_create_bus(DEVICE(obj), "ssi");
++}
++
++static const VMStateDescription rp2040_spi_vmstate = {
++    .name = TYPE_RP2040_SPI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_CLOCK(clk, RP2040SpiState),
++        VMSTATE_UINT32(cr0, RP2040SpiState),
++        VMSTATE_UINT32(cr1, RP2040SpiState),
++        VMSTATE_UINT32(cpsr, RP2040SpiState),
++        VMSTATE_UINT32(imsc, RP2040SpiState),
++        VMSTATE_UINT32(dmacr, RP2040SpiState),
++        VMSTATE_BOOL(overrun, RP2040SpiState),
++        VMSTATE_UINT16_ARRAY(rx, RP2040SpiState, RP2040_SPI_FIFO_DEPTH),
++        VMSTATE_UINT32(rx_head, RP2040SpiState),
++        VMSTATE_UINT32(rx_len, RP2040SpiState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void rp2040_spi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, rp2040_spi_reset);
++    dc->vmsd = &rp2040_spi_vmstate;
++}
++
++static const TypeInfo rp2040_spi_info = {
++    .name          = TYPE_RP2040_SPI,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(RP2040SpiState),
++    .instance_init = rp2040_spi_init,
++    .class_init    = rp2040_spi_class_init,
++};
++
++static void rp2040_spi_register_types(void)
++{
++    type_register_static(&rp2040_spi_info);
++}
++type_init(rp2040_spi_register_types)
+diff --git a/include/hw/adc/rp2040_adc.h b/include/hw/adc/rp2040_adc.h
+new file mode 100644
+index 0000000..7c96d4f
+--- /dev/null
++++ b/include/hw/adc/rp2040_adc.h
+@@ -0,0 +1,33 @@
++/*
++ * RP2040 ADC emulation
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ADC_RP2040_ADC_H
++#define HW_ADC_RP2040_ADC_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_RP2040_ADC "rp2040-adc"
++OBJECT_DECLARE_SIMPLE_TYPE(RP2040AdcState, RP2040_ADC)
++
++#define RP2040_ADC_BASE 0x4004c000
++#define RP2040_ADC_SIZE 0x4000
++#define RP2040_ADC_NUM_INPUTS 5
++
++struct RP2040AdcState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t cs;
++    uint32_t div;
++    uint16_t result;
++    uint16_t input[RP2040_ADC_NUM_INPUTS];
++};
++
++/* Sets what an input measures, from 0 to 4095. Input 4 is the temperature. */
++void rp2040_adc_set_input(RP2040AdcState *s, unsigned input, uint16_t value);
++
++#endif
+diff --git a/include/hw/arm/rp2040.h b/include/hw/arm/rp2040.h
+index 2d9a0ab..ca2899b 100644
+--- a/include/hw/arm/rp2040.h
++++ b/include/hw/arm/rp2040.h
+@@ -9,6 +9,7 @@
+ #ifndef HW_ARM_RP2040_H
+ #define HW_ARM_RP2040_H
+ 
++#include "hw/adc/rp2040_adc.h"
+ #include "hw/arm/armv7m.h"
+ #include "hw/char/pl011.h"
+ #include "hw/core/clock.h"
+@@ -31,6 +32,7 @@
+ #include "hw/misc/rp2040_vreg.h"
+ #include "hw/misc/rp2040_watchdog.h"
+ #include "hw/misc/rp2040_xosc.h"
++#include "hw/ssi/rp2040_spi.h"
+ #include "hw/ssi/rp2040_xip.h"
+ #include "qom/object.h"
+ 
+@@ -66,6 +68,8 @@ struct RP2040State {
+ 
+     ARMv7MState armv7m[RP2040_NUM_CORES];
+     PL011State uart[2];
++    RP2040AdcState adc;
++    RP2040SpiState spi[2];
+     RP2040BusCtrlState busctrl;
+     RP2040ClocksState clocks;
+     RP2040DmaState dma;
+diff --git a/include/hw/dma/rp2040_dma.h b/include/hw/dma/rp2040_dma.h
+index 4b4dae4..bc377d4 100644
+--- a/include/hw/dma/rp2040_dma.h
++++ b/include/hw/dma/rp2040_dma.h
+@@ -7,6 +7,7 @@
+ #ifndef HW_DMA_RP2040_DMA_H
+ #define HW_DMA_RP2040_DMA_H
+ 
++#include "hw/core/clock.h"
+ #include "hw/core/sysbus.h"
+ #include "system/memory.h"
+ #include "qom/object.h"
+@@ -21,6 +22,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP2040DmaState, RP2040_DMA)
+ #define RP2040_DMA_NUM_DREQS 64
+ #define RP2040_DMA_NUM_TIMERS 4
+ 
++#define RP2040_DREQ_SPI0_TX 16
++#define RP2040_DREQ_SPI1_TX 18
+ #define RP2040_DREQ_UART0_TX 20
+ #define RP2040_DREQ_UART0_RX 21
+ #define RP2040_DREQ_UART1_TX 22
+@@ -41,6 +44,8 @@ typedef struct RP2040DmaChannel {
+     uint32_t reload_count;
+     uint32_t ctrl;
+     bool paced_nyi_logged;
++    bool block_active;
++    int64_t block_end_ns;
+ } RP2040DmaChannel;
+ 
+ typedef struct RP2040DmaPacingTimer {
+@@ -57,6 +62,12 @@ struct RP2040DmaState {
+     MemoryRegion *dma_mr;
+     AddressSpace dma_as;
+     qemu_irq irq[RP2040_DMA_NUM_IRQS];
++    Clock *clk_sys;
++    bool block_pacing;
++    QEMUTimer *block_timer;
++    bool block_servicing;
++    int64_t block_now_ns;
++    uint64_t dreq_period_ps[RP2040_DMA_NUM_DREQS];
+ 
+     RP2040DmaChannel chan[RP2040_DMA_NUM_CHANNELS];
+     uint32_t intr;
+@@ -74,4 +85,12 @@ struct RP2040DmaState {
+     uint32_t pending_dreq[RP2040_DMA_NUM_DREQS];
+ };
+ 
++/*
++ * For peripherals that accept data at a constant rate, such as a transmitter
++ * that never has to wait. Whole blocks are then moved at once, and the channel
++ * finishes when the last transfer would have. 0 disconnects the DREQ.
++ */
++void rp2040_dma_set_dreq_period(RP2040DmaState *s, unsigned dreq,
++                                uint64_t period_ps);
++
+ #endif
+diff --git a/include/hw/misc/rp2040_sio.h b/include/hw/misc/rp2040_sio.h
+index 58eb3d1..8f58f66 100644
+--- a/include/hw/misc/rp2040_sio.h
++++ b/include/hw/misc/rp2040_sio.h
+@@ -17,6 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP2040SioState, RP2040_SIO)
+ #define RP2040_SIO_BASE 0xd0000000
+ #define RP2040_SIO_NUM_CORES 2
+ #define RP2040_SIO_FIFO_DEPTH 8
++#define RP2040_SIO_NUM_GPIOS 30
+ #define RP2040_SIO_NUM_INTERPS 2
+ #define RP2040_SIO_INTERP_NUM_LANES 2
+ #define RP2040_SIO_INTERP_NUM_BASES 3
+@@ -32,6 +33,9 @@ struct RP2040SioState {
+ 
+     RP2040SioCoreView core_view[RP2040_SIO_NUM_CORES];
+     qemu_irq fifo_irq[RP2040_SIO_NUM_CORES];
++    /* Pins that software drives. Others are high, as with a pull-up. */
++    qemu_irq gpio_pin[RP2040_SIO_NUM_GPIOS];
++    uint32_t gpio_pin_level;
+     uint32_t gpio_in;
+     uint32_t gpio_hi_in;
+     uint32_t gpio_out;
+diff --git a/include/hw/ssi/rp2040_spi.h b/include/hw/ssi/rp2040_spi.h
+new file mode 100644
+index 0000000..8a85203
+--- /dev/null
++++ b/include/hw/ssi/rp2040_spi.h
+@@ -0,0 +1,51 @@
++/*
++ * RP2040 SPI controller (Arm PL022 with the RP2040 register aliases)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_SSI_RP2040_SPI_H
++#define HW_SSI_RP2040_SPI_H
++
++#include "hw/core/clock.h"
++#include "hw/core/sysbus.h"
++#include "hw/ssi/ssi.h"
++#include "qom/object.h"
++
++#define TYPE_RP2040_SPI "rp2040-spi"
++OBJECT_DECLARE_SIMPLE_TYPE(RP2040SpiState, RP2040_SPI)
++
++#define RP2040_SPI0_BASE 0x4003c000
++#define RP2040_SPI1_BASE 0x40040000
++#define RP2040_SPI_SIZE  0x4000
++#define RP2040_SPI_FIFO_DEPTH 8
++
++/* Told how long one frame takes on the wire, in picoseconds */
++typedef void (*RP2040SpiRateCallback)(void *opaque, uint64_t frame_ps);
++
++struct RP2040SpiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    SSIBus *ssi;
++    Clock *clk;
++
++    RP2040SpiRateCallback rate_cb;
++    void *rate_opaque;
++
++    uint32_t cr0;
++    uint32_t cr1;
++    uint32_t cpsr;
++    uint32_t imsc;
++    uint32_t dmacr;
++    bool overrun;
++    uint16_t rx[RP2040_SPI_FIFO_DEPTH];
++    uint32_t rx_head;
++    uint32_t rx_len;
++};
++
++void rp2040_spi_set_rate_callback(RP2040SpiState *s, RP2040SpiRateCallback cb,
++                                  void *opaque);
++
++#endif
+diff --git a/tests/qtest/gametiger-v3-test.c b/tests/qtest/gametiger-v3-test.c
+new file mode 100644
+index 0000000..08d9f54
+--- /dev/null
++++ b/tests/qtest/gametiger-v3-test.c
+@@ -0,0 +1,246 @@
++/*
++ * Tests of the GameTiger V3 console, and of the RP2040 parts it needs
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++
++#define SRAM            0x20000000
++#define SPI0            0x4003c000
++#define ADC             0x4004c000
++#define DMA             0x50000000
++#define SIO             0xd0000000
++#define ALIAS_SET       0x2000
++
++#define DMA_CH(n)       (DMA + (n) * 0x40)
++#define READ_ADDR       0x00
++#define WRITE_ADDR      0x04
++#define TRANS_COUNT     0x08
++#define CTRL_TRIG       0x0c
++#define AL1_CTRL        0x10
++#define AL3_READ_TRIG   0x3c
++#define DMA_INTR        (DMA + 0x400)
++#define DMA_TIMER0      (DMA + 0x420)
++#define DMA_ABORT       (DMA + 0x444)
++
++#define CTRL_EN         1
++#define CTRL_SIZE(n)    ((n) << 2)
++#define CTRL_INCR_READ  (1 << 4)
++#define CTRL_INCR_WRITE (1 << 5)
++#define CTRL_CHAIN(n)   ((n) << 11)
++#define CTRL_TREQ(n)    ((n) << 15)
++#define CTRL_BUSY       (1 << 24)
++#define TREQ_TIMER0     59
++#define TREQ_FORCE      63
++
++static QTestState *start(void)
++{
++    return qtest_init("-machine gametiger-v3 -display none");
++}
++
++static void test_fill(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    /* An odd length, across the border of two banks, with untouched ends */
++    qtest_writew(qts, SRAM + 0x100, 0xabcd);
++    qtest_writel(qts, DMA_CH(0) + READ_ADDR, SRAM + 0x100);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, SRAM + 0xf002);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 5001);
++    qtest_writel(qts, DMA_CH(0) + CTRL_TRIG, CTRL_EN | CTRL_SIZE(1) |
++                 CTRL_INCR_WRITE | CTRL_CHAIN(0) | CTRL_TREQ(TREQ_FORCE));
++    g_assert_cmphex(qtest_readw(qts, SRAM + 0xf000), ==, 0);
++    for (i = 0; i < 5001; i++) {
++        g_assert_cmphex(qtest_readw(qts, SRAM + 0xf002 + i * 2), ==, 0xabcd);
++    }
++    g_assert_cmphex(qtest_readw(qts, SRAM + 0xf002 + i * 2), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, DMA_CH(0) + WRITE_ADDR), ==,
++                    SRAM + 0xf002 + 5001 * 2);
++    g_assert_cmpuint(qtest_readl(qts, DMA_CH(0) + TRANS_COUNT), ==, 0);
++    qtest_quit(qts);
++}
++
++static void test_overlap(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    /* Copying to the next word repeats the first one, as it is read again */
++    for (i = 0; i < 40; i++) {
++        qtest_writel(qts, SRAM + i * 4, i + 1);
++    }
++    qtest_writel(qts, DMA_CH(0) + READ_ADDR, SRAM);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, SRAM + 4);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 32);
++    qtest_writel(qts, DMA_CH(0) + CTRL_TRIG, CTRL_EN | CTRL_SIZE(2) |
++                 CTRL_INCR_READ | CTRL_INCR_WRITE | CTRL_CHAIN(0) |
++                 CTRL_TREQ(TREQ_FORCE));
++    for (i = 0; i <= 32; i++) {
++        g_assert_cmpuint(qtest_readl(qts, SRAM + i * 4), ==, 1);
++    }
++    g_assert_cmpuint(qtest_readl(qts, SRAM + 33 * 4), ==, 34);
++    qtest_quit(qts);
++}
++
++/* A list of blocks, as the display uses it: 0 ends it */
++static void test_list(void)
++{
++    QTestState *qts = start();
++    uint32_t list = SRAM + 0x1000, target = SRAM + 0x2000;
++    int i;
++
++    for (i = 0; i < 20; i++) {
++        qtest_writel(qts, SRAM + 0x100 + i * 4, 100 + i);
++        qtest_writel(qts, SRAM + 0x200 + i * 4, 200 + i);
++    }
++    qtest_writel(qts, list, SRAM + 0x100);
++    qtest_writel(qts, list + 4, SRAM + 0x200);
++    qtest_writel(qts, list + 8, 0);
++    /* One transfer in 1000 cycles of the ring oscillator, which has 6 MHz */
++    qtest_writel(qts, DMA_TIMER0, 1 << 16 | 1000);
++
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, target);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 20);
++    qtest_writel(qts, DMA_CH(0) + AL1_CTRL, CTRL_EN | CTRL_SIZE(2) |
++                 CTRL_INCR_READ | CTRL_CHAIN(1) | CTRL_TREQ(TREQ_TIMER0));
++    qtest_writel(qts, DMA_CH(1) + READ_ADDR, list);
++    qtest_writel(qts, DMA_CH(1) + WRITE_ADDR, DMA_CH(0) + AL3_READ_TRIG);
++    qtest_writel(qts, DMA_CH(1) + TRANS_COUNT, 1);
++    qtest_writel(qts, DMA_CH(1) + CTRL_TRIG, CTRL_EN | CTRL_SIZE(2) |
++                 CTRL_INCR_READ | CTRL_CHAIN(1) | CTRL_TREQ(TREQ_FORCE));
++
++    /* The first block takes 20 * 1000 / 6 us */
++    qtest_clock_step(qts, 3300 * 1000);
++    g_assert_true(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    g_assert_cmphex(qtest_readl(qts, DMA_CH(1) + READ_ADDR), ==, list + 4);
++    g_assert_cmpuint(qtest_readl(qts, target), ==, 119);
++    qtest_clock_step(qts, 100 * 1000);
++    g_assert_true(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    g_assert_cmphex(qtest_readl(qts, DMA_CH(1) + READ_ADDR), ==, list + 8);
++    g_assert_cmpuint(qtest_readl(qts, target), ==, 219);
++    qtest_clock_step(qts, 3300 * 1000);
++    g_assert_false(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    g_assert_cmphex(qtest_readl(qts, DMA_CH(1) + READ_ADDR), ==, list + 12);
++    g_assert_cmphex(qtest_readl(qts, DMA_INTR), ==, 3);
++    qtest_quit(qts);
++}
++
++static void test_abort(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, DMA_TIMER0, 1 << 16 | 1000);
++    qtest_writel(qts, DMA_CH(0) + READ_ADDR, SRAM);
++    qtest_writel(qts, DMA_CH(0) + WRITE_ADDR, SRAM + 0x100);
++    qtest_writel(qts, DMA_CH(0) + TRANS_COUNT, 20);
++    qtest_writel(qts, DMA_CH(0) + CTRL_TRIG, CTRL_EN | CTRL_SIZE(2) |
++                 CTRL_INCR_READ | CTRL_CHAIN(0) | CTRL_TREQ(TREQ_TIMER0));
++    g_assert_true(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_writel(qts, DMA_ABORT, 1);
++    g_assert_false(qtest_readl(qts, DMA_CH(0) + CTRL_TRIG) & CTRL_BUSY);
++    qtest_clock_step(qts, 10 * 1000 * 1000);
++    g_assert_cmphex(qtest_readl(qts, DMA_INTR), ==, 0);
++    qtest_quit(qts);
++}
++
++static void test_spi(void)
++{
++    QTestState *qts = start();
++    int i;
++
++    qtest_writel(qts, SPI0 + 0x10, 2);
++    qtest_writel(qts, SPI0 + 0x00, 7);
++    qtest_writel(qts, SPI0 + ALIAS_SET + 0x04, 2);
++    g_assert_cmphex(qtest_readl(qts, SPI0 + 0x04), ==, 2);
++    /* More data than the receive FIFO holds must not stop the transmitter */
++    for (i = 0; i < 20; i++) {
++        qtest_writeb(qts, SPI0 + 0x08, 0);
++    }
++    g_assert_cmphex(qtest_readl(qts, SPI0 + 0x0c), ==, 0xf);
++    g_assert_cmphex(qtest_readl(qts, SPI0 + 0x18) & 1, ==, 1);
++    for (i = 0; i < 8; i++) {
++        qtest_readl(qts, SPI0 + 0x08);
++    }
++    g_assert_cmphex(qtest_readl(qts, SPI0 + 0x0c), ==, 0x3);
++    qtest_quit(qts);
++}
++
++static void set_machine(QTestState *qts, const char *name, const char *value)
++{
++    qtest_qmp_assert_success(qts, "{ 'execute': 'human-monitor-command',"
++                             "'arguments': { 'command-line': %s } }",
++                             g_strdup_printf("qom-set /machine %s %s", name,
++                                             value));
++}
++
++static void test_power(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, ADC, 1);
++    g_assert_cmphex(qtest_readl(qts, ADC), ==, 0x101);
++    qtest_writel(qts, ADC + ALIAS_SET, 4);
++    g_assert_cmpuint(qtest_readl(qts, ADC + 4), ==, 3930 * 4096 / 6600);
++    set_machine(qts, "battery-mv", "3300");
++    qtest_writel(qts, ADC + ALIAS_SET, 4);
++    g_assert_cmpuint(qtest_readl(qts, ADC + 4), ==, 2048);
++
++    g_assert_cmphex(qtest_readl(qts, SIO + 4) & (1 << 16), ==, 0);
++    set_machine(qts, "usb-power", "true");
++    g_assert_cmphex(qtest_readl(qts, SIO + 4) & (1 << 16), ==, 1 << 16);
++    qtest_quit(qts);
++}
++
++static void press(QTestState *qts, const char *key, bool down)
++{
++    qtest_qmp_assert_success(qts, "{ 'execute': 'input-send-event',"
++        "'arguments': { 'events': [ { 'type': 'key', 'data': { 'down': %i,"
++        "'key': { 'type': 'qcode', 'data': %s } } } ] } }", down, key);
++}
++
++static void test_buttons(void)
++{
++    static const struct {
++        const char *key;
++        int pin;
++    } keys[] = {
++        { "up", 17 }, { "down", 20 }, { "left", 19 }, { "right", 18 },
++        { "x", 6 }, { "z", 7 }, { "ret", 8 }, { "backspace", 9 },
++    };
++    const uint32_t all = 0x1e03c0;
++    QTestState *qts = start();
++    int i;
++
++    g_assert_cmphex(qtest_readl(qts, SIO + 4) & all, ==, all);
++    for (i = 0; i < ARRAY_SIZE(keys); i++) {
++        press(qts, keys[i].key, true);
++        g_assert_cmphex(qtest_readl(qts, SIO + 4) & all, ==,
++                        all & ~(1u << keys[i].pin));
++        press(qts, keys[i].key, false);
++    }
++    /* Two keys for the same button */
++    press(qts, "x", true);
++    press(qts, "spc", true);
++    press(qts, "x", false);
++    g_assert_cmphex(qtest_readl(qts, SIO + 4) & all, ==, all & ~(1u << 6));
++    press(qts, "spc", false);
++    g_assert_cmphex(qtest_readl(qts, SIO + 4) & all, ==, all);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/gametiger-v3/dma-fill", test_fill);
++    qtest_add_func("/gametiger-v3/dma-overlap", test_overlap);
++    qtest_add_func("/gametiger-v3/dma-list", test_list);
++    qtest_add_func("/gametiger-v3/dma-abort", test_abort);
++    qtest_add_func("/gametiger-v3/spi", test_spi);
++    qtest_add_func("/gametiger-v3/power", test_power);
++    qtest_add_func("/gametiger-v3/buttons", test_buttons);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ae4e204..19283ac 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -264,6 +264,7 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_VEXPRESS') ? ['test-arm-mptimer'] : []) + \
+   (config_all_devices.has_key('CONFIG_MICROBIT') ? ['microbit-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_GAMETIGER') ? ['gametiger-v3-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_RP2040') ?
+    ['rp2040-syscfg-test',
+      'rp2040-sysinfo-test',

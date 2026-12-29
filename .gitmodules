@@ -1,0 +1,6 @@
+[submodule "qemu"]
+	path = qemu
+	url = https://github.com/2xs/qemu-rp2040-pico.git
+	branch = rp2040-pico-v4-validation
+	shallow = true
+	ignore = all
